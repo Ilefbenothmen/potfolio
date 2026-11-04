@@ -311,7 +311,9 @@ footer .wrap{display:flex;justify-content:space-between;align-items:center;gap:1
    <a class="row" href="https://github.com/Ilefbenothmen" target="_blank" rel="noopener"><i class="fa-brands fa-github"></i>github.com/Ilefbenothmen</a>
    <a class="row" href="https://www.linkedin.com/in/ilef-ben-othmen-600319241/" target="_blank" rel="noopener"><i class="fa-brands fa-linkedin-in"></i>LinkedIn — Ilef Ben Othmen</a>
   </div>
-  <form class="box" id="contactForm">
+  <form class="box" id="contactForm" name="contact" method="POST" data-netlify="true" netlify-honeypot="bot-field">
+   <input type="hidden" name="form-name" value="contact">
+   <p hidden><label>Ne pas remplir : <input name="bot-field" tabindex="-1" autocomplete="off"></label></p>
    <div class="two">
     <div><label for="name">Nom complet</label><input class="fld" id="name" name="name" placeholder="Votre nom" autocomplete="name" maxlength="100" required></div>
     <div><label for="email">Email</label><input class="fld" id="email" name="email" type="email" placeholder="nom@email.com" autocomplete="email" maxlength="254" required></div>
@@ -652,13 +654,32 @@ const spy = new IntersectionObserver(es => es.forEach(en => {
 }), {rootMargin:"-35% 0px -55% 0px"});
 document.querySelectorAll("main section[id]").forEach(s => spy.observe(s));
 
-/* ===== Contact form (opens the mail client) ===== */
-$("contactForm").addEventListener("submit", e => {
+/* ===== Contact form (Netlify Forms) ===== */
+$("contactForm").addEventListener("submit", async e => {
  e.preventDefault();
- const f = new FormData(e.target), v = k => String(f.get(k) || "").trim();
- const body = `Bonjour Ilef,\n\n${v("message")}\n\nNom : ${v("name")}\nEmail : ${v("email")}`;
- $("st").textContent = "Votre application email va s'ouvrir...";
- location.href = `mailto:ilefbenothmen12@gmail.com?subject=${encodeURIComponent(v("subject"))}&body=${encodeURIComponent(body)}`;
+ const form = e.currentTarget;
+ const status = $("st");
+ const button = form.querySelector('button[type="submit"]');
+ const buttonContent = button.innerHTML;
+ button.disabled = true;
+ button.textContent = "Envoi en cours...";
+ status.textContent = "";
+ try {
+  const response = await fetch("/", {
+   method:"POST",
+   headers:{"Content-Type":"application/x-www-form-urlencoded"},
+   body:new URLSearchParams(new FormData(form)).toString()
+  });
+  if (!response.ok) throw new Error(`Contact form submission failed: ${response.status}`);
+  form.reset();
+  status.textContent = "Merci ! Votre message a bien été envoyé.";
+ } catch (error) {
+  console.error("Contact form submission failed:", error);
+  status.textContent = "L'envoi a échoué. Réessayez ou écrivez directement à ilefbenothmen12@gmail.com.";
+ } finally {
+  button.disabled = false;
+  button.innerHTML = buttonContent;
+ }
 });
 $("year").textContent = new Date().getFullYear();
 
