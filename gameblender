@@ -1,0 +1,3581 @@
+
+# =============================================================================
+
+import bpy
+import bmesh
+import math
+import random
+import time
+import warnings
+from math import pi, sin, cos, sqrt, atan2, radians, degrees
+from mathutils import Vector, Matrix, Euler, noise as mnoise
+from contextlib import contextmanager
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+# -----------------------------------------------------------------------------
+#  CONFIGURATION  (modifiez ici)
+# -----------------------------------------------------------------------------
+CFG = {
+    "ZOMBIE_COUNT":    20,        # nombre de zombies générés
+    "SEED":            2026,      # change la horde (poses, tenues, positions)
+    "CLEAR_SCENE":     True,      # supprime tout avant de générer
+    "SETUP_RENDER":    True,      # caméra, lumières, monde, EEVEE
+    "BEVEL_MODIFIERS": True,      # biseau non destructif (lisse les arêtes)
+    "KEFFIYEH_STYLE":  "bw",      # "bw" = noir/blanc | "red" = rouge/blanc
+    "RENDER_STILL":    False,     # True = rend une image à la fin
+    "OUTPUT_FILE":     "//the_last_survivor_hero.png",
+    "RESOLUTION":      (1920, 1080),
+}
+
+MATS = {}          # nom -> bpy.types.Material  (rempli par build_materials)
+
+
+# -----------------------------------------------------------------------------
+#  OUTILS GÉNÉRAUX
+# -----------------------------------------------------------------------------
+def srgb(h, a=1.0):
+    """'#rrggbb' (sRGB) -> tuple RGBA linéaire pour Blender."""
+    h = h.lstrip("#")
+    c = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    f = lambda x: x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
+    return (f(c[0]), f(c[1]), f(c[2]), a)
+
+
+def as_color(c):
+    if isinstance(c, str):
+        return srgb(c)
+    return tuple(c) if len(c) == 4 else (c[0], c[1], c[2], 1.0)
+
+
+def rot3(rot):
+    """Euler (tuple, radians) | Matrix -> Matrix 3x3."""
+    if rot is None:
+        return Matrix.Identity(3)
+    if isinstance(rot, Matrix):
+        return rot.to_3x3()
+    return Euler(rot, "XYZ").to_matrix()
+
+
+def basis_y(direction, hint=(0, 0, 1)):
+    """Matrice 3x3 dont l'axe Y local suit `direction` (Z local ~ hint)."""
+    y = Vector(direction).normalized()
+    z0 = Vector(hint).normalized()
+    if abs(y.dot(z0)) > 0.97:
+        z0 = Vector((1, 0, 0))
+    x = y.cross(z0).normalized()
+    z = x.cross(y).normalized()
+    return Matrix((x, y, z)).transposed()
+
+
+def ik2(root, target, l1, l2, pole):
+    """IK analytique à 2 os. Retourne (coude/genou, extrémité réelle)."""
+    root, target, pole = Vector(root), Vector(target), Vector(pole)
+    d = target - root
+    dist = d.length
+    maxd, mind = (l1 + l2) * 0.999, abs(l1 - l2) * 1.001 + 0.002
+    dist = min(max(dist, mind), maxd)
+    u = d.normalized() if d.length > 1e-6 else Vector((0, 0, -1))
+    a = (l1 * l1 - l2 * l2 + dist * dist) / (2.0 * dist)
+    h = sqrt(max(l1 * l1 - a * a, 0.0))
+    p = pole - u * pole.dot(u)
+    if p.length < 1e-5:
+        p = Vector((0, -1, 0)) - u * u.y
+    p.normalize()
+    return root + u * a + p * h, root + u * dist
+
+
+def make_collection(name, parent=None):
+    col = bpy.data.collections.get(name) or bpy.data.collections.new(name)
+    parent = parent or bpy.context.scene.collection
+    if col.name not in parent.children:
+        parent.children.link(col)
+    return col
+
+
+def clear_scene():
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o, do_unlink=True)
+    for c in list(bpy.data.collections):
+        bpy.data.collections.remove(c)
+    for blocks in (bpy.data.meshes, bpy.data.materials, bpy.data.lights,
+                   bpy.data.cameras, bpy.data.curves):
+        for b in list(blocks):
+            if b.users == 0:
+                blocks.remove(b)
+
+
+# -----------------------------------------------------------------------------
+#  MESH BUILDER  — génération de géométrie en Python pur, puis 1 mesh / objet
+#  (rapide, propre, multi-matériaux, sans opérateurs bpy.ops)
+# -----------------------------------------------------------------------------
+_ICO = {}
+
+
+def _ico(sub):
+    if sub not in _ICO:
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=sub, radius=1.0)
+        bm.verts.index_update()
+        verts = [v.co.copy() for v in bm.verts]
+        faces = [tuple(v.index for v in f.verts) for f in bm.faces]
+        bm.free()
+        _ICO[sub] = (verts, faces)
+    return _ICO[sub]
+
+
+class MeshBuilder:
+    def __init__(self, rng=None):
+        self.v, self.f, self.m = [], [], []
+        self.xf = Matrix.Identity(4)
+        self.rng = rng or random.Random(0)
+
+    # ---- repère local (pile de transformations) -----------------------------
+    @contextmanager
+    def frame(self, loc=(0, 0, 0), rot=None, scale=1.0, matrix=None):
+        old = self.xf
+        if matrix is not None:
+            M = matrix
+        else:
+            M = (Matrix.Translation(Vector(loc)) @ rot3(rot).to_4x4()
+                 @ Matrix.Scale(scale, 4))
+        self.xf = old @ M
+        try:
+            yield self
+        finally:
+            self.xf = old
+
+    # ---- ajout brut ----------------------------------------------------------
+    def add(self, pts, faces, mat):
+        base, xf = len(self.v), self.xf
+        self.v.extend(xf @ Vector(p) for p in pts)
+        for fc in faces:
+            if len(set(fc)) < 3:
+                continue
+            self.f.append(tuple(base + i for i in fc))
+            self.m.append(mat)
+
+    def poly(self, pts, mat):
+        self.add(pts, [tuple(range(len(pts)))], mat)
+
+    # ---- boîte (taper = réduction de la face haute, btaper = face basse) -----
+    def box(self, center, size, mat, rot=None, taper=(1, 1), btaper=(1, 1),
+            jitter=0.0):
+        hx, hy, hz = size[0] / 2, size[1] / 2, size[2] / 2
+        R, c, rg = rot3(rot), Vector(center), self.rng
+        corners = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+                   (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
+        pts = []
+        for sx, sy, sz in corners:
+            t = taper if sz > 0 else btaper
+            p = Vector((sx * hx * t[0], sy * hy * t[1], sz * hz))
+            if jitter:
+                p += Vector((rg.uniform(-jitter, jitter) for _ in range(3)))
+            pts.append(R @ p + c)
+        faces = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+                 (2, 3, 7, 6), (0, 4, 7, 3), (1, 2, 6, 5)]
+        self.add(pts, faces, mat)
+
+    # ---- anneau / loft / tube -------------------------------------------------
+    @staticmethod
+    def _ring(c, axis, rx, ry, sides, phase, ref):
+        axis = Vector(axis).normalized()
+        ref = Vector(ref) if ref is not None else Vector((1, 0, 0))
+        u = ref - axis * ref.dot(axis)
+        if u.length < 1e-4:
+            alt = Vector((0, 1, 0))
+            u = alt - axis * alt.dot(axis)
+        u.normalize()
+        v = axis.cross(u)
+        ph = (pi / sides) if phase is None else phase
+        return [Vector(c) + u * (rx * cos(ph + 2 * pi * k / sides))
+                + v * (ry * sin(ph + 2 * pi * k / sides)) for k in range(sides)]
+
+    def loft(self, rings, mat, cap_start=True, cap_end=True, wrap=False):
+        n, R = len(rings[0]), len(rings)
+        pts = [p for r in rings for p in r]
+        faces = []
+        for i in range(R if wrap else R - 1):
+            i2 = (i + 1) % R
+            for j in range(n):
+                j2 = (j + 1) % n
+                faces.append((i * n + j, i * n + j2, i2 * n + j2, i2 * n + j))
+        if not wrap:
+            if cap_start:
+                faces.append(tuple(reversed(range(n))))
+            if cap_end:
+                faces.append(tuple(range((R - 1) * n, R * n)))
+        # orientation automatique : les normales doivent regarder vers l'extérieur
+        c0 = sum(rings[0], Vector()) / n
+        c1 = sum(rings[1 % R], Vector()) / n
+        mid = (c0 + c1) / 2
+        for f in faces[:n]:
+            q = [pts[k] for k in f]
+            nrm = (q[1] - q[0]).cross(q[3] - q[0])
+            if nrm.length > 1e-10:
+                fc = sum(q, Vector()) / 4
+                if nrm.dot(fc - mid) < 0:
+                    faces = [tuple(reversed(x)) for x in faces]
+                break
+        # (pts sont déjà en repère local du builder -> add() applique self.xf)
+        self.add(pts, faces, mat)
+
+    def tube(self, pts, radii, mat, sides=8, caps=(True, True), ref=None,
+             jag=0.0, jag_end=0.0, phase=None):
+        pts = [Vector(p) for p in pts]
+        radii = [r if isinstance(r, (tuple, list)) else (r, r) for r in radii]
+        n, rings = len(pts), []
+        for i, p in enumerate(pts):
+            a = pts[min(i + 1, n - 1)] - pts[max(i - 1, 0)]
+            if a.length < 1e-6:
+                a = Vector((0, 0, 1))
+            rings.append(self._ring(p, a, radii[i][0], radii[i][1], sides,
+                                    phase, ref))
+        rg = self.rng
+        if jag > 0:
+            ax = (pts[1] - pts[0]).normalized()
+            rings[0] = [q + ax * rg.uniform(0, jag) for q in rings[0]]
+        if jag_end > 0:
+            ax = (pts[-2] - pts[-1]).normalized()
+            rings[-1] = [q + ax * rg.uniform(0, jag_end) for q in rings[-1]]
+        self.loft(rings, mat, caps[0], caps[1])
+
+    def cone(self, a, b, r, mat, sides=8, cap=True):
+        a, b = Vector(a), Vector(b)
+        ring = self._ring(a, b - a, r, r, sides, None, None)
+        faces = [(j, (j + 1) % sides, sides) for j in range(sides)]
+        if cap:
+            faces.append(tuple(reversed(range(sides))))
+        self.add(ring + [b], faces, mat)
+
+    def lathe(self, center, profile, mat, sides=12, cap_top=True, jitter=0.0,
+              rot=None):
+        """Révolution d'un profil [(rayon, hauteur), ...] autour de Z."""
+        R, c, rg = rot3(rot), Vector(center), self.rng
+        rings = []
+        for (r, z) in profile:
+            ring = []
+            for k in range(sides):
+                a = 2 * pi * k / sides
+                rr = r * (1 + (rg.uniform(-jitter, jitter) if jitter else 0))
+                ring.append(R @ Vector((rr * cos(a), rr * sin(a), z)) + c)
+            rings.append(ring)
+        self.loft(rings, mat, True, cap_top)
+
+    def torus(self, center, major, minor, mat, axis=(0, 1, 0), nmaj=14, nmin=6):
+        c, ax = Vector(center), Vector(axis).normalized()
+        u = ax.cross(Vector((0, 0, 1)))
+        if u.length < 1e-4:
+            u = Vector((1, 0, 0))
+        u.normalize()
+        v = ax.cross(u)
+        rings = []
+        for i in range(nmaj):
+            a = 2 * pi * i / nmaj
+            d = u * cos(a) + v * sin(a)
+            cc = c + d * major
+            rings.append([cc + d * (minor * cos(2 * pi * k / nmin))
+                          + ax * (minor * sin(2 * pi * k / nmin))
+                          for k in range(nmin)])
+        self.loft(rings, mat, wrap=True)
+
+    def blob(self, center, radii, mat, rot=None, sub=1, jitter=0.0, cut=None):
+        verts, faces = _ico(sub)
+        R, c, rg = rot3(rot), Vector(center), self.rng
+        pts = []
+        for p in verts:
+            q = Vector((p.x * radii[0], p.y * radii[1], p.z * radii[2]))
+            if jitter:
+                q += Vector((rg.uniform(-jitter, jitter) for _ in range(3)))
+            pts.append(R @ q + c)
+        if cut is not None:
+            faces = [f for f in faces
+                     if not cut(sum((pts[i] for i in f), Vector()) / len(f))]
+        self.add(pts, faces, mat)
+
+    def strip(self, path, width, mat, hint=(0, 0, 1)):
+        path = [Vector(p) for p in path]
+        n, hint = len(path), Vector(hint)
+        L, Rr = [], []
+        for i, p in enumerate(path):
+            t = path[min(i + 1, n - 1)] - path[max(i - 1, 0)]
+            side = t.cross(hint)
+            side = side.normalized() if side.length > 1e-6 else Vector((1, 0, 0))
+            w = width[i] if isinstance(width, (list, tuple)) else width
+            L.append(p - side * w / 2)
+            Rr.append(p + side * w / 2)
+        self.add(L + Rr, [(i, i + 1, n + i + 1, n + i) for i in range(n - 1)], mat)
+
+    def disc(self, center, rx, ry, mat, sides=10, rot=0.0, jitter=0.0):
+        c, rg, pts = Vector(center), self.rng, []
+        for k in range(sides):
+            a = 2 * pi * k / sides + rot
+            j = 1 + (rg.uniform(-jitter, jitter) if jitter else 0)
+            pts.append(c + Vector((rx * j * cos(a), ry * j * sin(a), 0)))
+        self.poly(pts, mat)
+
+    def grid(self, x0, x1, y0, y1, nx, ny, mat, zfn=None):
+        pts = []
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                x = x0 + (x1 - x0) * i / nx
+                y = y0 + (y1 - y0) * j / ny
+                pts.append((x, y, zfn(x, y) if zfn else 0.0))
+        faces = []
+        for j in range(ny):
+            for i in range(nx):
+                a = j * (nx + 1) + i
+                faces.append((a, a + 1, a + nx + 2, a + nx + 1))
+        self.add(pts, faces, mat)
+
+    # ---- post-traitement / création de l'objet --------------------------------
+    def transform_all(self, M):
+        self.v = [M @ p for p in self.v]
+
+    def bounds(self):
+        xs, ys, zs = [p.x for p in self.v], [p.y for p in self.v], [p.z for p in self.v]
+        return (Vector((min(xs), min(ys), min(zs))),
+                Vector((max(xs), max(ys), max(zs))))
+
+    def to_object(self, name, collection, origin="bottom", smooth=40,
+                  bevel=0.0, loc=(0, 0, 0), rot=(0, 0, 0), parent=None):
+        if not self.v:
+            return None
+        lo, hi = self.bounds()
+        if origin == "bottom":
+            pivot = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+        elif origin == "zero":
+            pivot = Vector((0, 0, 0))
+        else:
+            pivot = Vector(origin)
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata([tuple(p - pivot) for p in self.v], [], self.f)
+        used = list(dict.fromkeys(self.m))
+        idx = {nm: i for i, nm in enumerate(used)}
+        for nm in used:
+            mesh.materials.append(MATS[nm])
+        mesh.polygons.foreach_set("material_index", [idx[m] for m in self.m])
+        mesh.update()
+        # ombrage lisse par angle (faces lisses + arêtes vives au-delà du seuil)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        thr = radians(smooth)
+        for fc in bm.faces:
+            fc.smooth = True
+        for e in bm.edges:
+            if len(e.link_faces) == 2:
+                try:
+                    if e.calc_face_angle(0.0) > thr:
+                        e.smooth = False
+                except Exception:
+                    pass
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new(name, mesh)
+        collection.objects.link(obj)
+        obj.location = Vector(loc) + (pivot if parent is None else pivot)
+        obj.rotation_euler = rot
+        if parent is not None:
+            obj.parent = parent
+        if bevel > 0 and CFG["BEVEL_MODIFIERS"]:
+            m = obj.modifiers.new("Bevel", "BEVEL")
+            m.width, m.segments = bevel, 2
+            m.limit_method = "ANGLE"
+            m.angle_limit = radians(32)
+        return obj
+
+
+# -----------------------------------------------------------------------------
+#  MINI-API SHADERS PROCÉDURAUX (aucune texture externe, aucun UV requis)
+# -----------------------------------------------------------------------------
+class Sh:
+    def __init__(self, name, **bsdf):
+        old = bpy.data.materials.get(name)
+        if old:
+            bpy.data.materials.remove(old)
+        self.mat = bpy.data.materials.new(name)
+        try:
+            self.mat.use_nodes = True
+        except Exception:
+            pass
+        self.nt = self.mat.node_tree
+        self.nt.nodes.clear()
+        self.out = self.nt.nodes.new("ShaderNodeOutputMaterial")
+        self.bsdf = self.nt.nodes.new("ShaderNodeBsdfPrincipled")
+        self.nt.links.new(self.bsdf.outputs["BSDF"], self.out.inputs["Surface"])
+        self._co = None
+        for k, v in bsdf.items():
+            self.set(k, v)
+        MATS[name] = self.mat
+
+    # -- liaison / valeur ------------------------------------------------------
+    def _ls(self, sock, val):
+        if val is None:
+            return
+        if isinstance(val, bpy.types.NodeSocket):
+            self.nt.links.new(val, sock)
+        else:
+            if isinstance(val, str):
+                val = srgb(val)
+            if sock.type == "RGBA" and len(val) == 3:
+                val = (val[0], val[1], val[2], 1.0)
+            sock.default_value = val
+
+    def set(self, key, val):
+        key = key.replace("_", " ")
+        self._ls(self.bsdf.inputs[key], val)
+        if key == "Base Color" and not isinstance(val, bpy.types.NodeSocket):
+            self.mat.diffuse_color = as_color(val)
+
+    # -- coordonnées -----------------------------------------------------------
+    def coord(self):
+        if self._co is None:
+            self._co = self.nt.nodes.new("ShaderNodeTexCoord")
+        return self._co.outputs["Object"]
+
+    def sep(self, vec=None):
+        n = self.nt.nodes.new("ShaderNodeSeparateXYZ")
+        self._ls(n.inputs["Vector"], vec or self.coord())
+        return n.outputs["X"], n.outputs["Y"], n.outputs["Z"]
+
+    def xz(self):
+        """Vecteur (x, z, 0) : textures planes sur les façades (plan XZ)."""
+        x, y, z = self.sep()
+        n = self.nt.nodes.new("ShaderNodeCombineXYZ")
+        self.nt.links.new(x, n.inputs["X"])
+        self.nt.links.new(z, n.inputs["Y"])
+        return n.outputs["Vector"]
+
+    def mapping(self, scale=(1, 1, 1), vec=None):
+        n = self.nt.nodes.new("ShaderNodeMapping")
+        self._ls(n.inputs["Vector"], vec or self.coord())
+        n.inputs["Scale"].default_value = scale
+        return n.outputs["Vector"]
+
+    # -- textures --------------------------------------------------------------
+    def noise(self, scale=5.0, detail=4.0, rough=0.5, dist=0.0, vec=None):
+        n = self.nt.nodes.new("ShaderNodeTexNoise")
+        n.noise_dimensions = "3D"
+        self._ls(n.inputs["Vector"], vec or self.coord())
+        n.inputs["Scale"].default_value = scale
+        n.inputs["Detail"].default_value = detail
+        n.inputs["Roughness"].default_value = rough
+        n.inputs["Distortion"].default_value = dist
+        return n.outputs["Fac"]
+
+    def voro_edge(self, scale=1.0, vec=None):
+        n = self.nt.nodes.new("ShaderNodeTexVoronoi")
+        n.voronoi_dimensions = "3D"
+        n.feature = "DISTANCE_TO_EDGE"
+        self._ls(n.inputs["Vector"], vec or self.coord())
+        n.inputs["Scale"].default_value = scale
+        return n.outputs["Distance"]
+
+    def checker(self, scale=10.0, vec=None):
+        n = self.nt.nodes.new("ShaderNodeTexChecker")
+        self._ls(n.inputs["Vector"], vec or self.coord())
+        n.inputs["Scale"].default_value = scale
+        return n.outputs["Fac"]
+
+    def brick(self, scale, vec, c1, c2, mortar, msize=0.03):
+        n = self.nt.nodes.new("ShaderNodeTexBrick")
+        self._ls(n.inputs["Vector"], vec)
+        n.inputs["Scale"].default_value = scale
+        n.inputs["Mortar Size"].default_value = msize
+        n.inputs["Color1"].default_value = as_color(c1)
+        n.inputs["Color2"].default_value = as_color(c2)
+        n.inputs["Mortar"].default_value = as_color(mortar)
+        return n.outputs["Color"], n.outputs["Fac"]
+
+    def objrand(self):
+        n = self.nt.nodes.new("ShaderNodeObjectInfo")
+        return n.outputs["Random"]
+
+    # -- opérations ------------------------------------------------------------
+    def ramp(self, fac, stops, interp="LINEAR"):
+        n = self.nt.nodes.new("ShaderNodeValToRGB")
+        cr = n.color_ramp
+        cr.interpolation = interp
+        els = cr.elements
+        els[1].position = stops[-1][0]
+        els[0].position = stops[0][0]
+        els[0].color = as_color(stops[0][1])
+        els[1].color = as_color(stops[-1][1])
+        for pos, col in stops[1:-1]:
+            e = els.new(pos)
+            e.color = as_color(col)
+        self._ls(n.inputs["Fac"], fac)
+        return n.outputs["Color"]
+
+    def maprange(self, v, fmin, fmax, tmin=0.0, tmax=1.0, clamp=True):
+        n = self.nt.nodes.new("ShaderNodeMapRange")
+        n.clamp = clamp
+        self._ls(n.inputs["Value"], v)
+        n.inputs["From Min"].default_value = fmin
+        n.inputs["From Max"].default_value = fmax
+        n.inputs["To Min"].default_value = tmin
+        n.inputs["To Max"].default_value = tmax
+        return n.outputs["Result"]
+
+    def math(self, op, a, b=None, clamp=False):
+        n = self.nt.nodes.new("ShaderNodeMath")
+        n.operation = op
+        n.use_clamp = clamp
+        self._ls(n.inputs[0], a)
+        if b is not None:
+            self._ls(n.inputs[1], b)
+        return n.outputs["Value"]
+
+    def mix(self, a, b, fac, blend="MIX"):
+        n = self.nt.nodes.new("ShaderNodeMix")
+        n.data_type = "RGBA"
+        n.blend_type = blend
+        n.clamp_factor = True
+        self._ls(n.inputs[0], fac)
+        self._ls(n.inputs[6], a)
+        self._ls(n.inputs[7], b)
+        return n.outputs[2]
+
+    def bump(self, height, strength=0.3, dist=0.02):
+        n = self.nt.nodes.new("ShaderNodeBump")
+        n.inputs["Strength"].default_value = strength
+        n.inputs["Distance"].default_value = dist
+        self._ls(n.inputs["Height"], height)
+        return n.outputs["Normal"]
+
+
+# =============================================================================
+#  MATÉRIAUX PROCÉDURAUX  (variation unique par objet via "Object Info > Random")
+# =============================================================================
+def mat_fabric(name, c1, c2, rough=0.92, scale=5.0, weave=260.0, bump=0.25):
+    sh = Sh(name, Roughness=rough)
+    n = sh.noise(scale, 6, 0.55)
+    col = sh.ramp(n, [(0.30, c1), (0.70, c2)])
+    w = sh.noise(weave, 2, 0.5)
+    col = sh.mix(col, "#000000", sh.math("MULTIPLY", w, 0.12))
+    sh.set("Base_Color", col)
+    sh.set("Normal", sh.bump(w, bump, 0.004))
+    return sh
+
+
+def mat_paint(name, paint, rust=0.5, metallic=0.55, rough=0.42, dirt=0.6,
+              rust_col="#6b2f10", rust_col2="#3a1a0a"):
+    """Peinture métallique + rouille + saleté (voitures, barils, bennes…)."""
+    sh = Sh(name)
+    big = sh.noise(2.2, 6, 0.6, dist=0.3)
+    fine = sh.noise(40, 5, 0.6)
+    mask = sh.maprange(sh.math("ADD", big, sh.math("MULTIPLY", fine, 0.35)),
+                       0.62 - rust * 0.35, 0.72 - rust * 0.3)
+    rcol = sh.ramp(fine, [(0.3, rust_col2), (0.7, rust_col)])
+    pcol = sh.ramp(big, [(0.3, paint), (0.8, paint)])
+    # saleté en bas + coulures
+    _, _, z = sh.sep()
+    grime = sh.maprange(z, 0.0, 0.7, dirt, 0.0)
+    pcol = sh.mix(pcol, "#15110d", grime)
+    col = sh.mix(pcol, rcol, mask)
+    sh.set("Base_Color", col)
+    sh.set("Metallic", sh.maprange(mask, 0, 1, metallic, 0.05))
+    sh.set("Roughness", sh.maprange(mask, 0, 1, rough, 0.88))
+    sh.set("Normal", sh.bump(sh.math("ADD", fine, mask), 0.35, 0.01))
+    return sh
+
+
+def build_materials():
+    MATS.clear()
+
+    # ------------------------------------------------------------ PEAUX ------
+    sh = Sh("M_PlayerSkin", Roughness=0.55, Subsurface_Weight=0.12,
+            Subsurface_Radius=(0.9, 0.35, 0.2), Subsurface_Scale=0.03)
+    n = sh.noise(35, 3, 0.5)
+    sh.set("Base_Color", sh.ramp(n, [(0.3, "#b5805a"), (0.7, "#c99468")]))
+    sh.set("Normal", sh.bump(sh.noise(300, 2, 0.5), 0.15, 0.003))
+
+    sh = Sh("M_ZombieSkin", Roughness=0.62, Subsurface_Weight=0.10,
+            Subsurface_Radius=(0.7, 0.25, 0.2), Subsurface_Scale=0.02)
+    rnd = sh.objrand()
+    base = sh.ramp(rnd, [(0.0, "#7f8c6c"), (0.5, "#a3a38c"), (1.0, "#6b7d7a")])
+    mott = sh.noise(14, 6, 0.6, dist=0.4)
+    base = sh.mix(base, "#3d3550", sh.maprange(mott, 0.45, 0.8, 0.0, 0.55))   # ecchymoses
+    vein = sh.maprange(sh.voro_edge(26), 0.0, 0.035, 0.6, 0.0)                 # veines
+    base = sh.mix(base, "#2c3a52", vein)
+    sh.set("Base_Color", base)
+    sh.set("Normal", sh.bump(sh.math("ADD", sh.noise(220, 3, 0.55), vein), 0.3, 0.004))
+
+    sh = Sh("M_Blood", Roughness=0.16, Coat_Weight=0.7, Coat_Roughness=0.05)
+    n = sh.noise(60, 3, 0.5)
+    sh.set("Base_Color", sh.ramp(n, [(0.3, "#2a0303"), (0.7, "#5a0808")]))
+    sh.set("Normal", sh.bump(n, 0.2, 0.004))
+
+    Sh("M_Bone", Roughness=0.55, Base_Color="#cfc6a6")
+    Sh("M_Teeth", Roughness=0.35, Base_Color="#b8aa7c")
+    Sh("M_EyeGlow", Base_Color="#000000", Emission_Color=srgb("#d8ff40"),
+       Emission_Strength=7.0)
+    Sh("M_EyeDark", Roughness=0.2, Base_Color="#1b100a")
+    Sh("M_ZombieHair", Roughness=0.85, Base_Color="#1a1612")
+    Sh("M_PlayerHair", Roughness=0.8, Base_Color="#16110d")
+
+    # ----------------------------------------------------- TISSUS / ÉQUIPEMENT
+    mat_fabric("M_PlayerShirt", "#454c2d", "#555d38")
+    mat_fabric("M_PlayerPants", "#3a3f2a", "#4a4a34")
+    mat_fabric("M_Vest", "#25271f", "#30332a", rough=0.85, weave=360, bump=0.4)
+    mat_fabric("M_VestPlate", "#1b1c17", "#24251f", rough=0.7)
+    mat_fabric("M_Pouch", "#3b3f2a", "#4a4e33", rough=0.9, weave=300)
+    mat_fabric("M_GearOlive", "#3a4128", "#4a5232")
+    sh = Sh("M_Leather", Roughness=0.5)
+    n = sh.noise(60, 4, 0.55)
+    sh.set("Base_Color", sh.ramp(n, [(0.3, "#1f140d"), (0.7, "#33221a")]))
+    sh.set("Normal", sh.bump(sh.noise(150, 3, 0.5), 0.35, 0.003))
+    sh = Sh("M_Glove", Roughness=0.6)
+    sh.set("Base_Color", sh.ramp(sh.noise(80, 3, 0.5), [(0.3, "#151515"), (0.7, "#232323")]))
+    sh.set("Normal", sh.bump(sh.noise(200, 2, 0.5), 0.3, 0.002))
+    Sh("M_Rubber", Roughness=0.85, Base_Color="#0d0d0e")
+
+    # Keffieh : damier fin + motif secondaire, tissu léger
+    sh = Sh("M_Keffiyeh", Roughness=0.95, Subsurface_Weight=0.05)
+    dark = "#101010" if CFG["KEFFIYEH_STYLE"] == "bw" else "#9a1410"
+    big = sh.checker(34)
+    small = sh.checker(68)
+    pat = sh.math("MULTIPLY", big, small)
+    col = sh.mix("#e9e6dc", dark, pat)
+    weave = sh.noise(420, 2, 0.5)
+    col = sh.mix(col, "#000000", sh.math("MULTIPLY", weave, 0.08))
+    sh.set("Base_Color", col)
+    sh.set("Normal", sh.bump(weave, 0.5, 0.002))
+    Sh("M_Cord", Roughness=0.7, Base_Color="#0a0a0a")
+
+    # ------------------------------------------------------------- ARME ------
+    sh = Sh("M_GunMetal", Metallic=0.9)
+    n = sh.noise(90, 4, 0.55)
+    sh.set("Base_Color", sh.ramp(n, [(0.3, "#16171a"), (0.7, "#2a2c30")]))
+    sh.set("Roughness", sh.maprange(n, 0, 1, 0.28, 0.6))
+    sh.set("Normal", sh.bump(n, 0.15, 0.002))
+    sh = Sh("M_GunPoly", Roughness=0.55)
+    sh.set("Base_Color", sh.ramp(sh.noise(120, 3, 0.5), [(0.3, "#1c1d1f"), (0.7, "#2a2b2d")]))
+    sh.set("Normal", sh.bump(sh.noise(250, 2, 0.5), 0.3, 0.002))
+    sh = Sh("M_GunWood", Roughness=0.55)
+    wave = sh.noise(30, 4, 0.6, dist=1.5, vec=sh.mapping((1, 0.12, 1)))
+    sh.set("Base_Color", sh.ramp(wave, [(0.3, "#4a2c18"), (0.7, "#6b4428")]))
+    Sh("M_Lens", Roughness=0.05, Base_Color="#10222a", Metallic=0.3)
+
+    # --------------------------------------------------------- ZOMBIE TENUE --
+    # Camouflage usé, sali, taché de sang ; teinte unique par zombie.
+    sh = Sh("M_ZombieCamo", Roughness=0.95)
+    n1 = sh.noise(3.2, 3, 0.6, dist=0.5)
+    camo = sh.ramp(n1, [(0.0, "#2c3220"), (0.40, "#4a5233"), (0.55, "#6a5a3a"),
+                        (0.72, "#1d2016")], "CONSTANT")
+    tint = sh.ramp(sh.objrand(), [(0.0, "#7a6a3e"), (1.0, "#3f5560")])
+    camo = sh.mix(camo, tint, 0.22, "OVERLAY")
+    dirt = sh.maprange(sh.noise(7, 6, 0.6), 0.35, 0.8, 0.0, 0.75)
+    camo = sh.mix(camo, "#17130e", dirt)
+    stain = sh.maprange(sh.noise(2.4, 5, 0.6, dist=0.4), 0.60, 0.70)
+    camo = sh.mix(camo, "#3a0a07", sh.math("MULTIPLY", stain, 0.85))
+    weave = sh.noise(280, 2, 0.5)
+    sh.set("Base_Color", camo)
+    sh.set("Normal", sh.bump(weave, 0.3, 0.004))
+
+    sh = Sh("M_ZombieRag", Roughness=1.0)
+    n = sh.noise(6, 5, 0.6)
+    rag = sh.ramp(n, [(0.3, "#2a2620"), (0.7, "#4a4338")])
+    rag = sh.mix(rag, "#3a0a07", sh.maprange(sh.noise(3, 4, 0.6), 0.55, 0.7, 0, 0.8))
+    sh.set("Base_Color", rag)
+    sh.set("Normal", sh.bump(sh.noise(240, 2, 0.5), 0.3, 0.004))
+    mat_fabric("M_ZombieVest", "#2a2c22", "#3a3c2e", rough=0.95)
+    sh = Sh("M_ZombieBoot", Roughness=0.7)
+    sh.set("Base_Color", sh.mix(sh.ramp(sh.noise(50, 4, 0.5), [(0.3, "#1a120c"), (0.7, "#2b1d14")]),
+                                "#3a2f22", sh.maprange(sh.noise(5, 4, 0.5), 0.5, 0.7, 0, 0.7)))
+    sh = Sh("M_Helmet", Roughness=0.6, Metallic=0.1)
+    n = sh.noise(4, 5, 0.6)
+    sh.set("Base_Color", sh.mix(sh.ramp(n, [(0.3, "#38402a"), (0.7, "#4d5738")]),
+                                "#16110c", sh.maprange(sh.noise(8, 5, 0.6), 0.4, 0.75, 0, 0.8)))
+    sh.set("Normal", sh.bump(sh.noise(90, 4, 0.5), 0.3, 0.004))
+
+    # --------------------------------------------------------- ENVIRONNEMENT -
+    # Asphalte : grain, fissures (Voronoi), flaques humides, rapiéçage
+    sh = Sh("M_Asphalt")
+    big = sh.noise(5, 8, 0.6)
+    grain = sh.noise(170, 2, 0.5)
+    col = sh.ramp(big, [(0.3, "#1b1b1d"), (0.7, "#2c2c2e")])
+    col = sh.mix(col, "#454547", sh.math("MULTIPLY", grain, 0.25))
+    crack = sh.maprange(sh.voro_edge(0.8), 0.0, 0.03, 1.0, 0.0)
+    col = sh.mix(col, "#060606", sh.math("MULTIPLY", crack, 0.9))
+    patch = sh.maprange(sh.noise(0.55, 4, 0.5), 0.46, 0.56)
+    sh.set("Base_Color", col)
+    sh.set("Roughness", sh.maprange(patch, 0, 1, 0.9, 0.22))
+    sh.set("Normal", sh.bump(sh.math("SUBTRACT", sh.math("ADD", grain, big), crack), 0.5, 0.02))
+
+    # Béton : fissures, coulures verticales, taches
+    sh = Sh("M_Concrete", Roughness=0.95)
+    big = sh.noise(3.0, 6, 0.55)
+    grain = sh.noise(110, 3, 0.5)
+    col = sh.ramp(big, [(0.3, "#7a7a76"), (0.7, "#9a9892")])
+    streak = sh.noise(3.5, 4, 0.6, vec=sh.mapping((1, 1, 0.12)))
+    col = sh.mix(col, "#2c2a26", sh.maprange(streak, 0.45, 0.85, 0.0, 0.65))
+    crack = sh.maprange(sh.voro_edge(0.9), 0.0, 0.010, 1.0, 0.0)
+    col = sh.mix(col, "#0d0d0c", sh.math("MULTIPLY", crack, 0.7))
+    sh.set("Base_Color", col)
+    sh.set("Normal", sh.bump(sh.math("SUBTRACT", sh.math("ADD", grain, big), crack), 0.6, 0.02))
+    Sh("M_DarkConcrete", Roughness=1.0, Base_Color="#2d2b29")
+    Sh("M_Interior", Roughness=1.0, Base_Color="#161514")
+
+    # Façade : crépi sale (teinte par bâtiment) qui s'écaille sur la brique
+    sh = Sh("M_Plaster", Roughness=0.93)
+    tint = sh.ramp(sh.objrand(), [(0.0, "#b7a98a"), (0.34, "#a3a8a2"),
+                                  (0.67, "#b79a82"), (1.0, "#8f9ba2")], "CONSTANT")
+    mott = sh.noise(4, 6, 0.55)
+    plaster = sh.mix(tint, "#3d392f", sh.maprange(mott, 0.4, 0.9, 0.0, 0.45))
+    _, _, z = sh.sep()
+    plaster = sh.mix(plaster, "#14110e", sh.maprange(z, 0.0, 1.6, 0.6, 0.0))   # crasse
+    streak = sh.noise(3.0, 5, 0.6, vec=sh.mapping((1, 1, 0.10)))
+    plaster = sh.mix(plaster, "#1b1814", sh.maprange(streak, 0.5, 0.9, 0.0, 0.7))
+    brick_col, brick_fac = sh.brick(2.4, sh.xz(), "#8a3f2a", "#6e3022", "#6d6a63", 0.035)
+    brick_col = sh.mix(brick_col, "#1a100c", sh.maprange(sh.noise(30, 4, 0.5), 0.4, 0.8, 0.0, 0.6))
+    flake = sh.maprange(sh.noise(2.6, 6, 0.55, dist=0.3), 0.56, 0.62)
+    crack = sh.maprange(sh.voro_edge(1.3), 0.0, 0.02, 1.0, 0.0)
+    col = sh.mix(plaster, brick_col, flake)
+    col = sh.mix(col, "#070707", sh.math("MULTIPLY", crack, 0.9))
+    sh.set("Base_Color", col)
+    sh.set("Roughness", sh.maprange(flake, 0, 1, 0.93, 0.8))
+    sh.set("Normal", sh.bump(sh.math("ADD", sh.math("MULTIPLY", brick_fac, flake),
+                                      sh.math("SUBTRACT", sh.noise(90, 3, 0.5), crack)), 0.8, 0.03))
+
+    # Peintures routières usées
+    for nm, c in (("M_RoadYellow", "#c3961a"), ("M_RoadWhite", "#bdbdb4")):
+        sh = Sh(nm, Roughness=0.8)
+        col = sh.mix(c, "#2a2a2a", sh.maprange(sh.noise(18, 5, 0.6), 0.45, 0.7, 0.0, 0.8))
+        sh.set("Base_Color", col)
+
+    sh = Sh("M_Puddle", Roughness=0.03, IOR=1.33, Base_Color="#050607")
+    sh.set("Specular_IOR_Level", 0.9)
+
+    Sh("M_Frame", Roughness=0.6, Metallic=0.5, Base_Color="#4d504b")
+    mat_paint("M_RustMetal", "#5a3a22", rust=1.0, metallic=0.3, rough=0.7)
+    mat_paint("M_CarRed", "#8a1c14", rust=0.55)
+    mat_paint("M_CarBlue", "#1f3a5c", rust=0.5)
+    mat_paint("M_CarWhite", "#b9b7ad", rust=0.6, dirt=0.8)
+    mat_paint("M_CarBurnt", "#1b1816", rust=0.8, rough=0.7)
+    mat_paint("M_BarrelRed", "#7a1c12", rust=0.7)
+    mat_paint("M_BarrelBlue", "#1e3d6e", rust=0.7)
+    mat_paint("M_BarrelGreen", "#2c5a2e", rust=0.7)
+    mat_paint("M_Dumpster", "#24503a", rust=0.6, dirt=0.9)
+    mat_paint("M_Lamp", "#3a3d3a", rust=0.7, metallic=0.4, rough=0.55)
+    Sh("M_CarDark", Roughness=0.75, Metallic=0.2, Base_Color="#0f0f10")
+    Sh("M_CarSeat", Roughness=0.95, Base_Color="#241c17")
+    Sh("M_Chrome", Roughness=0.25, Metallic=1.0, Base_Color="#6a6a6a")
+
+    sh = Sh("M_Glass", Roughness=0.04, Alpha=0.22, IOR=1.45, Base_Color="#7ea2a8")
+    try:
+        sh.mat.surface_render_method = "BLENDED"
+    except Exception:
+        pass
+
+    sh = Sh("M_Sandbag", Roughness=1.0)
+    w = sh.noise(150, 3, 0.5)
+    col = sh.ramp(sh.noise(5, 4, 0.5), [(0.3, "#6f6345"), (0.7, "#8d7d58")])
+    col = sh.mix(col, "#2a251a", sh.maprange(sh.noise(3, 5, 0.6), 0.5, 0.8, 0.0, 0.6))
+    sh.set("Base_Color", col)
+    sh.set("Normal", sh.bump(w, 0.6, 0.005))
+
+    sh = Sh("M_Cone", Roughness=0.6)
+    _, _, z = sh.sep()
+    stripe = sh.ramp(z, [(0.0, "#d6500a"), (0.30, "#d6500a"), (0.31, "#c9c4b8"),
+                         (0.42, "#c9c4b8"), (0.43, "#d6500a")], "CONSTANT")
+    sh.set("Base_Color", sh.mix(stripe, "#17130f", sh.maprange(sh.noise(9, 5, 0.6), 0.4, 0.8, 0.0, 0.7)))
+
+    sh = Sh("M_Flame", Base_Color="#000000", Emission_Color=srgb("#ff7a1a"),
+            Emission_Strength=9.0)
+    Sh("M_FlameCore", Base_Color="#000000", Emission_Color=srgb("#ffd45a"),
+       Emission_Strength=14.0)
+    Sh("M_Ember", Base_Color="#1a0a04", Emission_Color=srgb("#ff4a0a"),
+       Emission_Strength=3.0, Roughness=0.9)
+    Sh("M_Trash", Roughness=0.45, Base_Color="#0e1012")
+    return MATS
+
+
+# =============================================================================
+#  PERSONNAGES — squelette (FK + IK à 2 os) et construction du corps
+#  Convention Blender : le personnage regarde vers -Y, son flanc droit est -X.
+#  Origine des objets = centre des pieds, au sol (Z = 0). Échelle appliquée.
+# =============================================================================
+THIGH, SHIN, ANKLE_H = 0.44, 0.44, 0.085
+UARM, FARM = 0.30, 0.27
+
+# (z, rayon_x, rayon_y) de la cage thoracique, du ventre jusqu'aux épaules
+TORSO = [(0.10, 0.160, 0.110), (0.27, 0.172, 0.116), (0.42, 0.200, 0.134),
+         (0.55, 0.218, 0.130), (0.60, 0.130, 0.085)]
+
+
+def swing(pitch, splay, side):
+    """Direction d'un segment de bras : pitch 0=bas, 90=devant ; splay=écart."""
+    p, s_ = radians(pitch), radians(splay)
+    return Vector((side * sin(s_), -sin(p), -cos(p) * cos(s_))).normalized()
+
+
+def solve_skeleton(S):
+    b = S.get("bulk", 1.0)
+    py = S.get("pelvis_y", 0.0)
+    ank = {}
+    for side in (-1, 1):
+        fx, fy, lift, _yaw = S["feet"][side]
+        ank[side] = Vector((side * 0.10 + fx, fy, ANKLE_H + lift))
+    reach = (THIGH + SHIN) * 0.985
+    hz = S.get("pelvis_z", 0.945) - 0.03 - S.get("crouch", 0.0)
+    for side in (-1, 1):
+        dx, dy = ank[side].x - side * 0.10, ank[side].y - py
+        h2 = dx * dx + dy * dy
+        if h2 < reach * reach:
+            hz = min(hz, ank[side].z + sqrt(reach * reach - h2))
+    pelvis = Vector((0, py, hz + 0.03))
+    hunch = S.get("hunch", 0.0)
+    Mu = (Matrix.Translation(pelvis)
+          @ Matrix.Rotation(radians(S.get("twist", 0)), 4, "Z")
+          @ Matrix.Rotation(radians(S.get("roll", 0)), 4, "Y")
+          @ Matrix.Rotation(radians(S.get("lean", 0)), 4, "X"))
+
+    def U(x, y, z):                      # repère "haut du corps" -> personnage
+        return Mu @ Vector((x, y - hunch * max(0.0, z - 0.12) ** 2, z))
+
+    leg = {}
+    for side in (-1, 1):
+        hip = Vector((side * 0.10, py, hz))
+        knee, an = ik2(hip, ank[side], THIGH, SHIN, Vector((side * 0.10, -1, 0)))
+        leg[side] = (hip, knee, an)
+
+    nt = U(0, -0.012, 0.655)
+    hp, hr, hy = S.get("head", (0, 0, 0))
+    Rh = Mu.to_3x3() @ (Matrix.Rotation(radians(hy), 3, "Z")
+                        @ Matrix.Rotation(radians(hr), 3, "Y")
+                        @ Matrix.Rotation(radians(hp), 3, "X"))
+    Mh = Matrix.Translation(nt) @ Rh.to_4x4()
+    return dict(Mu=Mu, U=U, leg=leg, pelvis=pelvis, Mh=Mh, neck_top=nt, arm={})
+
+
+def solve_arms(S, SK):
+    U = SK["U"]
+    for side in (-1, 1):
+        spec = S["arms"][side]
+        k = spec.get("len", 1.0)
+        ul, fl = UARM * k, FARM * k
+        sh = U(side * 0.215, 0.0, 0.50)
+        if spec["mode"] == "fk":
+            el = sh + swing(spec["pitch"], spec["splay"], side) * ul
+            wr = el + swing(spec["pitch"] + spec["bend"], spec["splay"] * 0.6, side) * fl
+        else:
+            el, wr = ik2(sh, spec["pos"], ul, fl, spec["pole"])
+        SK["arm"][side] = (sh, el, wr)
+
+
+# -----------------------------------------------------------------------------
+#  Détails : main, pied, manche, lambeaux
+# -----------------------------------------------------------------------------
+def build_hand(mb, wr, d, side, mat, claw=False, rng=None):
+    R = basis_y(d, Vector((side, 0, 0)))
+    with mb.frame(matrix=Matrix.Translation(wr) @ R.to_4x4()):
+        mb.box((0, 0.045, 0), (0.085, 0.09, 0.034), mat, taper=(0.95, 1))
+        if claw:                                    # doigts crochus
+            for k in (-1.5, -0.5, 0.5, 1.5):
+                x = k * 0.02
+                a = Vector((x, 0.088, 0))
+                bnd = Vector((x * 1.35, 0.150 + 0.006 * (2 - abs(k)),
+                              -0.018 * (1 if rng is None else rng.uniform(0.5, 1.5))))
+                mb.tube([a, (a + bnd) / 2, bnd], [0.011, 0.009, 0.004], mat, sides=5)
+        else:
+            with mb.frame(loc=(0, 0.09, 0), rot=(0, 0, 0)):
+                mb.box((0, 0.04, -0.004), (0.082, 0.082, 0.028), mat, taper=(0.92, 0.9))
+        mb.box((side * 0.05, 0.02, 0), (0.024, 0.06, 0.024), mat,
+               rot=(0, 0, side * 0.35))                                  # pouce
+
+
+def build_foot(mb, an, kn, side, S, yaw, lift, boots):
+    M, b = S["mat"], S.get("bulk", 1.0)
+    d = (kn - an).normalized()
+    if boots:
+        mb.tube([an + d * 0.17, an - d * 0.012], [0.068 * b, 0.060 * b],
+                M["boot"], sides=8)
+        mb.tube([an + d * 0.165, an + d * 0.185], [0.074 * b, 0.072 * b],
+                M["boot"], sides=8)
+    pitch = radians(lift * 170)
+    mb.group = "foot." + mb.group.split(".")[-1]
+    with mb.frame(loc=an, rot=(pitch, 0, radians(yaw))):
+        if boots:
+            mb.box((0, -0.065, -0.045), (0.100, 0.27, 0.075), M["boot"], taper=(0.9, 0.92))
+            mb.box((0, -0.19, -0.052), (0.092, 0.09, 0.058), M["boot"], taper=(0.85, 0.7))
+            mb.box((0, -0.065, -0.080), (0.108, 0.29, 0.024), M["rubber"])
+            mb.box((0, 0.045, -0.068), (0.10, 0.07, 0.04), M["rubber"])
+        else:
+            mb.box((0, -0.06, -0.05), (0.082, 0.25, 0.06), M["skin"], taper=(0.95, 0.85))
+            for k in range(-2, 3):
+                mb.box((k * 0.017, -0.205, -0.065), (0.016, 0.04, 0.02), M["skin"])
+
+
+def build_sleeve(mb, sh, el, wr, uf, ff, ru, re_, rw, mat, ragged):
+    if ff > 0.02:
+        end = el + (wr - el) * ff
+        mb.tube([sh, el, end], [ru + 0.012, re_ + 0.012, re_ + (rw - re_) * ff + 0.01],
+                mat, sides=8, caps=(True, False), jag_end=0.05 if ragged else 0.0)
+    else:
+        end = sh + (el - sh) * uf
+        mb.tube([sh, end], [ru + 0.012, ru + (re_ - ru) * uf + 0.012], mat, sides=8,
+                caps=(True, False), jag_end=0.05 if ragged else 0.0)
+
+
+def rag_strip(mb, base, outward, length, width, mat, rng):
+    sway = Vector((rng.uniform(-0.04, 0.04), rng.uniform(-0.04, 0.04), 0))
+    p = [base, base + outward * 0.35 * length + Vector((0, 0, -length * 0.45)) + sway,
+         base + outward * 0.6 * length + Vector((0, 0, -length)) + sway * 1.8]
+    p = [Vector((q.x, q.y, max(q.z, 0.012))) for q in p]      # jamais sous le sol
+    mb.strip(p, [width, width * 0.85, width * 0.35], mat, hint=outward)
+
+
+# -----------------------------------------------------------------------------
+#  Tête
+# -----------------------------------------------------------------------------
+def build_head(mb, S, SK, rng):
+    z = S["kind"] == "zombie"
+    M = S["mat"]
+    sk = M["skin"]
+    sub = 2 if (S.get("lod", 1) >= 2 or not z) else 1
+    with mb.frame(matrix=SK["Mh"]):
+        mb.blob((0, 0.0, 0.098), (0.082, 0.097, 0.104), sk, sub=sub)
+        for sx in (-1, 1):
+            mb.blob((sx * 0.052, -0.066, 0.068), (0.030, 0.032, 0.026), sk, sub=1)
+            mb.box((sx * 0.088, 0.004, 0.098), (0.012, 0.03, 0.05), sk)
+        nose_rot = (0, 0, radians(rng.uniform(-14, 14))) if z else None
+        mb.box((0, -0.100, 0.082), (0.030, 0.042, 0.052), sk, rot=nose_rot, taper=(0.55, 0.7))
+        mb.box((0, -0.082, 0.135), (0.125, 0.032, 0.024), sk,
+               rot=(radians(-10 if z else -3), 0, 0))
+        jaw = S.get("jaw", 0.0)
+        with mb.frame(loc=(0, -0.010, 0.055), rot=(radians(jaw), 0, 0)):
+            mb.box((0, -0.038, -0.030), (0.104, 0.088, 0.072), sk, btaper=(0.62, 0.52))
+            if z:
+                for k in range(-2, 3):
+                    mb.box((k * 0.016, -0.074, -0.0035), (0.012, 0.008, 0.015), M["teeth"],
+                           rot=(0, 0, rng.uniform(-0.25, 0.25)))
+        if z:
+            mb.box((0, -0.062, 0.040), (0.076, 0.05, 0.022), M["blood"])
+            for k in range(-2, 3):
+                mb.box((k * 0.016, -0.088, 0.047), (0.012, 0.008, 0.016), M["teeth"])
+        for sx in (-1, 1):
+            if z:
+                mb.blob((sx * 0.034, -0.082, 0.115), (0.026, 0.016, 0.022), M["blood"], sub=1)
+                if S.get("eye_missing") != sx:
+                    mb.blob((sx * 0.034, -0.089, 0.115), (0.011, 0.009, 0.011), M["eye"], sub=1)
+            else:
+                mb.blob((sx * 0.034, -0.086, 0.115), (0.012, 0.008, 0.011), M["eye"], sub=1)
+        if not z:                                                  # barbe courte
+            mb.blob((0, -0.052, 0.004), (0.058, 0.046, 0.040), M["hair"], sub=1)
+            mb.box((0, -0.094, 0.064), (0.050, 0.012, 0.012), M["hair"])
+        else:
+            if S.get("hair"):
+                for _ in range(rng.randint(4, 7)):
+                    a, e = rng.uniform(0, 2 * pi), rng.uniform(0.2, 1.3)
+                    p = Vector((0.078 * sin(e) * cos(a), 0.092 * sin(e) * sin(a),
+                                0.098 + 0.098 * cos(e)))
+                    if p.y > -0.03:
+                        mb.blob(p, (0.032, 0.034, 0.026), M["hair"], sub=1, jitter=0.006)
+            if S.get("helmet"):
+                mb.blob((0, 0.006, 0.112), (0.101, 0.114, 0.098), M["helmet"],
+                        rot=(radians(rng.uniform(-14, 10)), 0, radians(rng.uniform(-18, 18))),
+                        sub=1, cut=lambda p: p.z < 0.085)
+            if rng.random() < 0.55:                               # joue arrachée
+                sx = rng.choice((-1, 1))
+                mb.blob((sx * 0.062, -0.060, 0.046), (0.010, 0.030, 0.032), M["blood"],
+                        rot=(0, 0, sx * 0.5), sub=1)
+                mb.blob((sx * 0.066, -0.060, 0.046), (0.006, 0.020, 0.020), M["bone"], sub=1)
+
+
+# -----------------------------------------------------------------------------
+#  Corps complet (peau + vêtements de base)
+# -----------------------------------------------------------------------------
+def build_body(mb, S, SK, rng):
+    z = S["kind"] == "zombie"
+    b = S.get("bulk", 1.0)
+    M, sk = S["mat"], S["mat"]["skin"]
+    U, Mu = SK["U"], SK["Mu"]
+    ux = Mu.to_3x3() @ Vector((1, 0, 0))
+    skew = S.get("skew", 0.0)
+
+    def torso_path(add=0.0, z0=None):
+        pts, rad = [], []
+        rows = list(TORSO)
+        if z0 is not None:
+            rows[0] = (z0, rows[0][1] + 0.016, rows[0][2] + 0.014)
+        for zz, rx, ry in rows:
+            pts.append(U(skew * max(0.0, zz - 0.3), 0, zz))
+            rad.append(((rx + add) * b, (ry + add * 1.1) * b))
+        return pts, rad
+
+    mb.group = "torso"
+    # bassin = pantalon
+    mb.tube([U(0, 0, -0.09), U(0, 0, 0.05), U(0, 0, 0.13)],
+            [(0.168 * b, 0.108 * b), (0.174 * b, 0.112 * b), (0.160 * b, 0.104 * b)],
+            M["pants"], sides=8, ref=ux)
+    # ceinture
+    mb.tube([U(0, 0, 0.075), U(0, 0, 0.115)], [(0.180 * b, 0.118 * b)] * 2,
+            M["gear"], sides=8, ref=ux)
+
+    if z:
+        pts, rad = torso_path()
+        mb.tube(pts, rad, sk, sides=8, ref=ux)                       # torse nu dessous
+        if S.get("jacket"):
+            pts, rad = torso_path(0.012, z0=0.035)
+            mb.tube(pts, rad, M["top"], sides=8, ref=ux, jag=rng.uniform(0.05, 0.15))
+        else:
+            pts, rad = torso_path(0.010, z0=0.20)
+            mb.tube(pts, rad, M["rag"], sides=8, ref=ux, jag=rng.uniform(0.06, 0.18))
+    else:
+        pts, rad = torso_path(0.012, z0=0.035)
+        mb.tube(pts, rad, M["top"], sides=8, ref=ux)
+
+    # cou
+    mb.tube([U(0, 0, 0.53), SK["neck_top"]], [0.056 * b, 0.048 * b], sk, sides=8)
+
+    # bras
+    for side in (-1, 1):
+        sh, el, wr = SK["arm"][side]
+        mb.group = "arm." + ("L" if side > 0 else "R")
+        spec = S["arms"][side]
+        ru, re_, rw = 0.058 * b, 0.047 * b, 0.038 * b
+        stump = spec.get("stump", False)
+        wr_e = el + (wr - el) * 0.55 if stump else wr
+        d = (wr - el).normalized()
+        mb.blob(sh, (0.068 * b,) * 3, M["top"] if (not z or S.get("jacket")) else sk, sub=1)
+        if z:
+            mb.tube([sh, el, wr_e], [ru, re_, re_ * 0.9 if stump else rw], sk, sides=7)
+            mb.blob(el, (re_ * 1.08,) * 3, sk, sub=1)
+            uf, ff = spec.get("sleeve", (1.0, 0.0))
+            if S.get("jacket") or uf < 0.9:
+                build_sleeve(mb, sh, el, wr_e, uf, min(ff, 0.55 if stump else ff), ru, re_, rw,
+                             M["top"], True)
+            if stump:
+                mb.blob(wr_e, (0.040 * b,) * 3, M["blood"], sub=1)
+                dd = (wr_e - el).normalized()
+                mb.tube([wr_e - dd * 0.02, wr_e + dd * 0.075], [0.011, 0.008], M["bone"], sides=5)
+            else:
+                build_hand(mb, wr, d, side, sk, claw=True, rng=rng)
+                if spec.get("bone"):                                  # fracture ouverte
+                    perp = d.cross(Vector((0, 0, 1)))
+                    perp = perp.normalized() if perp.length > 1e-4 else Vector((1, 0, 0))
+                    mid = el + (wr - el) * 0.45
+                    p0 = mid - d * 0.03 + perp * 0.035
+                    mb.blob(p0, (0.034, 0.034, 0.034), M["blood"], sub=1)
+                    mb.tube([p0, p0 + perp * 0.045 + d * 0.11], [0.008, 0.004], M["bone"], sides=5)
+        else:
+            mb.tube([sh, el, wr], [ru + 0.012, re_ + 0.012, rw + 0.012], M["top"], sides=8)
+            mb.blob(el, ((re_ + 0.014) * 1.05,) * 3, M["top"], sub=1)
+            build_hand(mb, wr, d, side, M["glove"])
+
+    # jambes + pieds
+    for side in (-1, 1):
+        hip, kn, an = SK["leg"][side]
+        mb.group = "leg." + ("L" if side > 0 else "R")
+        _fx, _fy, lift, yaw = S["feet"][side]
+        rt, rk, ra = 0.108 * b, 0.077 * b, 0.057 * b
+        pf = S.get("pants_frac", {-1: 1.0, 1: 1.0})[side]
+        if z:
+            mb.tube([hip, kn, an], [rt, rk, ra], sk, sides=7)
+        mb.tube([hip, kn], [rt + 0.012 * b, rk + 0.012 * b], M["pants"], sides=8)
+        mb.blob(kn, ((rk + 0.014 * b),) * 3, M["pants"], sub=1)
+        if pf > 0.02:
+            endp = kn + (an - kn) * pf
+            mb.tube([kn, endp], [rk + 0.012 * b, rk + (ra - rk) * pf + 0.01 * b], M["pants"],
+                    sides=8, caps=(False, False), jag_end=0.07 if pf < 0.97 else 0.0)
+            if z and pf < 0.97:
+                for _ in range(2):
+                    a = rng.uniform(0, 2 * pi)
+                    off = Vector((cos(a), sin(a), 0)) * (rk + 0.02)
+                    rag_strip(mb, endp + off, off.normalized(), rng.uniform(0.10, 0.22), 0.05,
+                              M["pants"], rng)
+        boots = S.get("boots", {-1: True, 1: True})[side]
+        build_foot(mb, an, kn, side, S, yaw, lift, boots)
+
+
+# -----------------------------------------------------------------------------
+#  Gilet tactique, keffieh, fusil d'assaut
+# -----------------------------------------------------------------------------
+def build_vest(mb, S, SK):
+    b = S.get("bulk", 1.0)
+    M = S["mat"]
+    with mb.frame(matrix=SK["Mu"]):
+        rows = [(0.18, 0.186, 0.128), (0.32, 0.202, 0.140), (0.45, 0.190, 0.138),
+                (0.54, 0.150, 0.114), (0.58, 0.120, 0.090)]
+        mb.tube([Vector((0, 0, r[0])) for r in rows], [(r[1] * b, r[2] * b) for r in rows],
+                M["vest"], sides=10, ref=(1, 0, 0))
+        mb.box((0, -0.142 * b, 0.415), (0.25, 0.034, 0.26), M["plate"], btaper=(0.9, 1))
+        mb.box((0, 0.142 * b, 0.415), (0.25, 0.034, 0.26), M["plate"], btaper=(0.9, 1))
+        for k in (-1, 0, 1):                                       # pochettes chargeurs
+            mb.box((k * 0.078, -0.163 * b, 0.285), (0.066, 0.04, 0.098), M["pouch"], taper=(1, 0.9))
+            mb.box((k * 0.078, -0.184 * b, 0.318), (0.060, 0.008, 0.030), M["pouch"])
+        mb.box((0.200 * b, -0.04, 0.34), (0.05, 0.10, 0.14), M["pouch"])
+        mb.box((-0.200 * b, -0.04, 0.30), (0.05, 0.10, 0.10), M["pouch"])
+        for zz in (0.36, 0.41, 0.46, 0.50):                        # sangles MOLLE
+            mb.box((0, -0.162 * b, zz), (0.24, 0.006, 0.012), M["vest"])
+        mb.tube([Vector((0, 0, 0.17)), Vector((0, 0, 0.28))], [(0.192 * b, 0.133 * b)] * 2,
+                M["pouch"], sides=10, ref=(1, 0, 0), caps=(False, False))
+        for sx in (-1, 1):                                          # bretelles
+            mb.box((sx * 0.105, -0.01, 0.585), (0.07, 0.2, 0.02), M["vest"], rot=(0, sx * 0.25, 0))
+
+
+def build_keffiyeh(mb, S, SK):
+    rng = mb.rng
+    with mb.frame(matrix=SK["Mh"]):
+        # coque enroulée avec ouverture pour le visage
+        def opening(p):
+            return abs(p.x) < 0.072 and p.y < -0.030 and -0.040 < p.z < 0.150
+        mb.blob((0, 0.008, 0.078), (0.103, 0.116, 0.150), "M_Keffiyeh", sub=2, cut=opening)
+        for _ in range(5):                                          # plis / bourrelets
+            a = rng.uniform(0, 2 * pi)
+            mb.blob((0.095 * cos(a), 0.108 * sin(a) + 0.01, rng.uniform(0.0, 0.17)),
+                    (0.028, 0.03, 0.024), "M_Keffiyeh", sub=1, jitter=0.004)
+        mb.tube([Vector((0, 0.006, 0.145)), Vector((0, 0.006, 0.172))],
+                [(0.099, 0.112), (0.098, 0.111)], "M_Cord", sides=12, caps=(False, False))
+        # écharpe sous le menton
+        mb.tube([Vector((0, 0.0, -0.075)), Vector((0, 0.0, -0.01))],
+                [(0.088, 0.092), (0.090, 0.094)], "M_Keffiyeh", sides=10, caps=(False, False))
+        # pan retombant sur l'épaule droite
+        path = [Vector((-0.095, 0.02, 0.04)), Vector((-0.115, 0.05, -0.06)),
+                Vector((-0.17, 0.04, -0.16)), Vector((-0.205, -0.01, -0.28)),
+                Vector((-0.215, -0.03, -0.37))]
+        mb.strip(path, [0.09, 0.12, 0.14, 0.14, 0.12], "M_Keffiyeh", hint=(0, -1, 0))
+
+
+def build_rifle(mb, Mr):
+    G, P, W = "M_GunMetal", "M_GunPoly", "M_GunWood"
+    with mb.frame(matrix=Mr):
+        mb.box((0, 0, 0), (0.046, 0.30, 0.062), G)                        # boîtier
+        mb.box((0, -0.02, 0.041), (0.040, 0.26, 0.022), G)                 # couvre-culasse
+        mb.box((0, 0.10, 0.056), (0.030, 0.05, 0.012), G)                  # hausse
+        mb.box((0, -0.30, 0.004), (0.054, 0.27, 0.058), W, taper=(0.92, 1))  # garde-main
+        mb.box((0, -0.30, 0.040), (0.040, 0.25, 0.014), G)                 # rail supérieur
+        mb.tube([(0, -0.43, 0.012), (0, -0.70, 0.012)], [0.0115, 0.0105], G, sides=8)
+        mb.box((0, -0.55, 0.036), (0.016, 0.03, 0.048), G)                 # guidon
+        mb.tube([(0, -0.70, 0.012), (0, -0.752, 0.012)], [0.017, 0.017], G, sides=8)  # compensateur
+        mb.box((0, 0.30, -0.012), (0.040, 0.24, 0.085), P, taper=(1, 1), btaper=(1, 1))  # crosse
+        mb.box((0, 0.425, -0.022), (0.046, 0.022, 0.108), "M_Rubber")      # plaque de couche
+        with mb.frame(loc=(0, 0.09, -0.035), rot=(radians(18), 0, 0)):
+            mb.box((0, 0, -0.055), (0.034, 0.045, 0.11), P, taper=(1, 0.9))   # poignée
+        mb.box((0, 0.015, -0.042), (0.010, 0.095, 0.008), G)               # pontet
+        with mb.frame(loc=(0, -0.07, -0.03), rot=(radians(-12), 0, 0)):
+            mb.box((0, 0, -0.07), (0.030, 0.052, 0.15), G)                 # chargeur
+            with mb.frame(loc=(0, 0, -0.14), rot=(radians(-14), 0, 0)):
+                mb.box((0, 0, -0.03), (0.030, 0.052, 0.07), G)
+        mb.box((0, -0.03, 0.076), (0.034, 0.075, 0.042), P)                # viseur point rouge
+        mb.box((0, -0.072, 0.078), (0.026, 0.004, 0.028), "M_Lens")
+        mb.box((0, -0.07, 0.052), (0.020, 0.06, 0.014), G)
+        mb.box((0.026, 0.06, 0.01), (0.008, 0.04, 0.014), G)               # poignée d'armement
+
+
+# -----------------------------------------------------------------------------
+#  Zombie : détails (blessures, lambeaux, gilet…)
+# -----------------------------------------------------------------------------
+def zombie_extras(mb, S, SK, rng):
+    M, b = S["mat"], S.get("bulk", 1.0)
+    U, Mu = SK["U"], SK["Mu"]
+    R = Mu.to_3x3()
+    # blessures sur le torse
+    for _ in range(rng.randint(2, 5)):
+        zz = rng.uniform(0.18, 0.52)
+        x = rng.uniform(-0.12, 0.12)
+        pos = U(x, -(0.138 * b + 0.01), zz)
+        n = R @ Vector((0, -1, 0))
+        r = rng.uniform(0.025, 0.06)
+        mb.blob(pos, (r, 0.012, r * rng.uniform(0.8, 1.5)), M["blood"], rot=basis_y(n),
+                sub=1, jitter=r * 0.35)
+        if rng.random() < 0.4:                                   # chair à vif
+            mb.blob(pos + n * 0.006, (r * 0.45, 0.010, r * 0.5), M["bone"], rot=basis_y(n),
+                    sub=1, jitter=r * 0.2)
+    # lambeaux sous la veste
+    for _ in range(rng.randint(3, 7)):
+        a = rng.uniform(0, 2 * pi)
+        base = U(cos(a) * 0.18 * b, sin(a) * 0.118 * b, rng.uniform(0.04, 0.10))
+        out = R @ Vector((cos(a), sin(a), 0))
+        rag_strip(mb, base, out, rng.uniform(0.12, 0.30), rng.uniform(0.05, 0.09),
+                  M["top"] if S.get("jacket") else M["rag"], rng)
+    if S.get("vest"):
+        build_vest(mb, S, SK)
+    # plaies dorsales
+    n = R @ Vector((0, 1, 0))
+    mb.blob(U(rng.uniform(-0.08, 0.08), 0.138 * b + 0.01, rng.uniform(0.25, 0.5)),
+            (0.05, 0.012, 0.07), M["blood"], rot=basis_y(n), sub=1)
+
+
+# =============================================================================
+#  SPÉCIFICATIONS & CRÉATION DES OBJETS : JOUEUR + ZOMBIES
+# =============================================================================
+def fk_arm(pitch, splay, bend, **kw):
+    d = dict(mode="fk", pitch=pitch, splay=splay, bend=bend)
+    d.update(kw)
+    return d
+
+
+def base_mats(**over):
+    m = dict(skin="M_PlayerSkin", top="M_PlayerShirt", pants="M_PlayerPants",
+             boot="M_Leather", glove="M_Glove", hair="M_PlayerHair", eye="M_EyeDark",
+             gear="M_Leather", vest="M_Vest", plate="M_VestPlate", pouch="M_Pouch",
+             rubber="M_Rubber", blood="M_Blood", bone="M_Bone", teeth="M_Teeth",
+             rag="M_ZombieRag", helmet="M_Helmet")
+    m.update(over)
+    return m
+
+
+def player_spec():
+    return dict(
+        kind="player", s=1.0, bulk=1.0, lean=4, twist=14, hunch=0.0, crouch=0.025,
+        head=(-3, 0, -13), lod=2,
+        feet={-1: (-0.04, 0.10, 0.0, -20), 1: (0.02, -0.22, 0.0, 12)},
+        pants_frac={-1: 1.0, 1: 1.0}, boots={-1: True, 1: True},
+        mat=base_mats())
+
+
+def zombie_spec(rng, idx):
+    j = rng.uniform
+    arch = rng.choice(["reacher", "reacher", "shambler", "shambler", "hunched", "lurcher"])
+    S = dict(kind="zombie", arch=arch, s=j(0.93, 1.07), bulk=j(0.92, 1.14),
+             twist=j(-12, 12), roll=j(-6, 6), skew=j(-0.03, 0.03))
+    if arch == "reacher":
+        S.update(lean=j(6, 18), hunch=j(0.0, 0.25), head=(j(-18, -2), j(-18, 18), j(-14, 14)))
+        arms = [fk_arm(j(68, 100), j(4, 22), j(4, 26)) for _ in (0, 1)]
+    elif arch == "shambler":
+        S.update(lean=j(14, 26), hunch=j(0.2, 0.4), head=(j(10, 30), j(-26, 26), j(-18, 18)))
+        arms = [fk_arm(j(4, 28), j(6, 18), j(8, 36)) for _ in (0, 1)]
+    elif arch == "hunched":
+        S.update(lean=j(28, 38), hunch=j(0.25, 0.4), crouch=j(0.03, 0.07),
+                 head=(j(-32, -16), j(-20, 20), j(-14, 14)))
+        arms = [fk_arm(j(60, 95), j(5, 20), j(5, 25)), fk_arm(j(8, 30), j(6, 18), j(10, 30))]
+        rng.shuffle(arms)
+    else:                                                       # lurcher : hurle bras levé
+        S.update(lean=j(8, 16), hunch=j(0.0, 0.2), head=(j(-28, -12), j(-12, 12), j(-12, 12)))
+        arms = [fk_arm(j(120, 150), j(10, 35), j(5, 20)), fk_arm(j(15, 40), j(8, 20), j(10, 30))]
+        rng.shuffle(arms)
+    S["arms"] = {-1: arms[0], 1: arms[1]}
+    # asymétrie : un bras plus long, parfois un moignon ou une fracture ouverte
+    longside = rng.choice((-1, 1))
+    S["arms"][longside]["len"] = j(1.10, 1.25)
+    S["arms"][-longside]["len"] = j(0.90, 1.0)
+    if rng.random() < 0.12:
+        S["arms"][rng.choice((-1, 1))]["stump"] = True
+    elif rng.random() < 0.25:
+        S["arms"][rng.choice((-1, 1))]["bone"] = True
+    for side in (-1, 1):
+        S["arms"][side]["sleeve"] = rng.choice([(1.0, 0.9), (1.0, 0.35), (0.8, 0.0), (0.45, 0.0)])
+    # démarche traînante
+    front, stride = rng.choice((-1, 1)), j(0.12, 0.30)
+    feet = {}
+    for side in (-1, 1):
+        yaw = side * j(5, 25) if rng.random() > 0.25 else -side * j(5, 15)
+        if side == front:
+            feet[side] = (j(-0.02, 0.04), -stride, rng.choice((0.0, 0.0, j(0.03, 0.11))), yaw)
+        else:
+            feet[side] = (j(-0.02, 0.04), stride * 0.6, 0.0, yaw)
+    S["feet"] = feet
+    S["jacket"] = rng.random() < 0.8
+    S["vest"] = rng.random() < 0.30
+    S["helmet"] = rng.random() < 0.22
+    S["hair"] = (not S["helmet"]) and rng.random() < 0.6
+    S["pants_frac"] = {s: (1.0 if rng.random() < 0.25 else j(0.35, 0.95)) for s in (-1, 1)}
+    S["boots"] = {s: rng.random() < 0.7 for s in (-1, 1)}
+    S["jaw"] = j(28, 40) if arch == "lurcher" else j(8, 30)
+    S["eye_missing"] = rng.choice((-1, 1)) if rng.random() < 0.15 else 0
+    S["mat"] = base_mats(skin="M_ZombieSkin", top="M_ZombieCamo", pants="M_ZombieCamo",
+                         boot="M_ZombieBoot", glove="M_ZombieSkin", hair="M_ZombieHair",
+                         eye="M_EyeGlow", gear="M_GearOlive", vest="M_ZombieVest",
+                         plate="M_ZombieVest", pouch="M_ZombieVest")
+    return S
+
+
+# -----------------------------------------------------------------------------
+def build_player(col):
+    """Joueur : hiérarchie Player_Root > Body / Vest / Keffiyeh / Rifle."""
+    S = player_spec()
+    SK = solve_skeleton(S)
+    Mu, U = SK["Mu"], SK["U"]
+    # fusil épaulé : repère lié au haut du corps ; les bras viennent le saisir (IK)
+    Mr = (Mu @ Matrix.Translation((-0.075, -0.27, 0.43))
+          @ Matrix.Rotation(radians(-3), 4, "X") @ Matrix.Rotation(radians(5), 4, "Z"))
+    grip_r = Mr @ Vector((0, 0.107, -0.087))
+    grip_l = Mr @ Vector((0, -0.25, -0.045))
+    S["arms"] = {}
+    for side, grip in ((-1, grip_r), (1, grip_l)):
+        d = (grip - U(side * 0.215, 0, 0.5)).normalized()
+        S["arms"][side] = dict(mode="ik", pos=grip - d * 0.05,
+                               pole=Vector((side * 0.5, 0.35, -1)))
+    solve_arms(S, SK)
+
+    root = bpy.data.objects.new("Player_Root", None)
+    root.empty_display_type = "ARROWS"
+    root.empty_display_size = 0.6
+    col.objects.link(root)
+    rng = random.Random(CFG["SEED"] + 7)
+
+    mb = MeshBuilder(rng)
+    build_body(mb, S, SK, rng)
+    build_head(mb, S, SK, rng)
+    body = mb.to_object("Player_Body", col, origin="zero", smooth=48, bevel=0.003, parent=root)
+
+    mb = MeshBuilder(rng)
+    build_vest(mb, S, SK)
+    vest = mb.to_object("Player_TacticalVest", col, origin=U(0, 0, 0.40), smooth=40,
+                        bevel=0.004, parent=root)
+
+    mb = MeshBuilder(rng)
+    build_keffiyeh(mb, S, SK)
+    kef = mb.to_object("Player_Keffiyeh", col, origin=SK["Mh"] @ Vector((0, 0, 0.10)),
+                       smooth=60, parent=root)
+
+    mb = MeshBuilder(rng)
+    build_rifle(mb, Mr)
+    rifle = mb.to_object("Player_AssaultRifle", col, origin=grip_r, smooth=35,
+                         bevel=0.002, parent=root)
+    return root, [body, vest, kef, rifle]
+
+
+def build_zombie(col, idx, loc, rot_z, lod):
+    rng = random.Random(CFG["SEED"] * 1000 + idx * 97 + 13)
+    S = zombie_spec(rng, idx)
+    S["lod"] = lod
+    SK = solve_skeleton(S)
+    solve_arms(S, SK)
+    mb = MeshBuilder(rng)
+    with mb.frame(scale=S["s"]):
+        build_body(mb, S, SK, rng)
+        build_head(mb, S, SK, rng)
+        zombie_extras(mb, S, SK, rng)
+    obj = mb.to_object("Zombie_%02d" % (idx + 1), col, origin="zero", smooth=48,
+                       bevel=0.003, loc=loc, rot=(0, 0, rot_z))
+    obj["archetype"] = S["arch"]
+    return obj
+
+
+# =============================================================================
+#  ENVIRONNEMENT — rue en ruine, façades éventrées, voitures, barricades…
+#  Axe de la rue = Y. Le joueur est au nord (+Y) et regarde vers -Y.
+# =============================================================================
+ROAD_HALF = 5.5
+BAY, FH, PIER, DEPTH, WALL_T = 2.7, 3.3, 0.6, 7.0, 0.42
+
+
+def rpick(rng, seq):
+    return seq[rng.randrange(len(seq))]
+
+
+# ---------------------------------------------------------------- RUE -------
+def build_street(col, rng):
+    holes = [(rng.uniform(-3.5, 3.5), rng.uniform(-42, 6), rng.uniform(0.5, 1.1),
+              rng.uniform(0.04, 0.09)) for _ in range(9)]
+
+    def zfn(x, y):
+        h = (mnoise.noise(Vector((x * 0.30, y * 0.30, 1.7))) * 0.020
+             + mnoise.noise(Vector((x * 1.7, y * 1.7, 5.2))) * 0.007)
+        for px, py, pr, pd in holes:
+            d = sqrt((x - px) ** 2 + (y - py) ** 2)
+            if d < pr:
+                h -= pd * (1 - (d / pr) ** 2)
+        return h
+
+    mb = MeshBuilder(rng)
+    mb.grid(-ROAD_HALF, ROAD_HALF, -54, 18, 22, 96, "M_Asphalt", zfn)
+    road = mb.to_object("Street_Road", col, origin="zero", smooth=60)
+
+    d = MeshBuilder(rng)
+    y = -52.0
+    while y < 16:                                    # double ligne jaune usée
+        for x in (-0.14, 0.14):
+            if rng.random() > 0.15:
+                d.box((x, y + 1.5, zfn(x, y + 1.5) + 0.016), (0.12, 3.0, 0.012), "M_RoadYellow")
+        y += 7.0
+    for x in (-4.9, 4.9):                            # lignes de rive
+        y = -52.0
+        while y < 16:
+            L = rng.uniform(3, 7)
+            if rng.random() > 0.3:
+                d.box((x, y + L / 2, zfn(x, y + L / 2) + 0.016), (0.14, L, 0.012), "M_RoadWhite")
+            y += L + rng.uniform(0.5, 3)
+    for k in range(-8, 9):                           # passage piéton
+        if rng.random() > 0.22:
+            d.box((k * 0.55, -14.0, zfn(k * 0.55, -14) + 0.016), (0.32, 3.0, 0.012), "M_RoadWhite")
+    for _ in range(7):                               # flaques
+        cx, cy = rng.uniform(-4.2, 4.2), rng.uniform(-46, 8)
+        d.disc((cx, cy, zfn(cx, cy) + 0.026), rng.uniform(0.8, 2.2), rng.uniform(0.6, 1.4),
+               "M_Puddle", sides=14, rot=rng.uniform(0, pi), jitter=0.18)
+    for _ in range(14):                              # traînées de sang
+        cx, cy = rng.uniform(-3.5, 3.5), rng.uniform(-34, 2)
+        d.disc((cx, cy, zfn(cx, cy) + 0.022), rng.uniform(0.15, 0.6), rng.uniform(0.15, 0.5),
+               "M_Blood", sides=9, rot=rng.uniform(0, pi), jitter=0.3)
+    for _ in range(55):                              # gravats sur la chaussée
+        s = rng.uniform(0.05, 0.26)
+        cx, cy = rng.uniform(-5.2, 5.2), rng.uniform(-48, 12)
+        d.box((cx, cy, zfn(cx, cy) + s * 0.4), (s, s * rng.uniform(0.6, 1.3), s * 0.7),
+              rpick(rng, ("M_Concrete", "M_DarkConcrete", "M_Plaster")),
+              rot=(rng.uniform(-0.5, 0.5), rng.uniform(-0.5, 0.5), rng.uniform(0, pi)), jitter=s * 0.12)
+    det = d.to_object("Street_MarkingsDetails", col, origin="zero", smooth=40)
+
+    s = MeshBuilder(rng)
+    for side in (-1, 1):                             # trottoirs fissurés / affaissés
+        y = -54.0
+        while y < 18:
+            if rng.random() > 0.06:
+                sink = rng.uniform(-0.07, 0.0)
+                s.box((side * (ROAD_HALF + 1.85), y + 1.5, 0.08 + sink), (3.7, 2.96, 0.16),
+                      "M_Concrete", rot=(rng.uniform(-0.03, 0.03), rng.uniform(-0.04, 0.04), 0),
+                      jitter=0.008)
+            y += 3.0
+    walk = s.to_object("Street_Sidewalks", col, origin="zero", smooth=40, bevel=0.01)
+
+    g = MeshBuilder(rng)
+    g.poly([(-150, -150, -0.12), (150, -150, -0.12), (150, 150, -0.12), (-150, 150, -0.12)],
+           "M_DarkConcrete")
+    gnd = g.to_object("Ground_Far", col, origin="zero", smooth=60)
+    return [road, det, walk, gnd], zfn
+
+
+# ------------------------------------------------------------ BÂTIMENTS -----
+def build_building(col, name, loc, rot_z, bays, floors, rng):
+    mb = MeshBuilder(rng)
+    W = bays * BAY
+    xs = -W / 2
+    top = []
+    for b in range(bays):                            # étages restants par travée
+        t = floors - rpick(rng, (0, 0, 1, 1, 2))
+        if top:
+            t = max(top[-1] - 1, min(top[-1] + 1, t))
+        top.append(max(1, t))
+    hole_x = xs + rng.uniform(0.8, bays - 0.8) * BAY
+    hole_z = rng.uniform(0.8, max(1.3, floors - 0.9)) * FH
+    hole_R = rng.uniform(1.0, 1.6) * BAY
+
+    def piece(x0, x1, z0, z1):
+        if x1 - x0 < 0.05 or z1 - z0 < 0.05:
+            return
+        cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
+        d = sqrt((cx - hole_x) ** 2 + (cz - hole_z) ** 2) / hole_R
+        if d < 0.85:
+            return
+        if d < 1.2 and rng.random() < 0.6:           # bord cassé : boîte réduite
+            fx, fz = rng.uniform(0.45, 0.9), rng.uniform(0.45, 0.9)
+            x0, x1 = (x0, x0 + (x1 - x0) * fx) if cx > hole_x else (x1 - (x1 - x0) * fx, x1)
+            z0, z1 = (z0, z0 + (z1 - z0) * fz) if cz > hole_z else (z1 - (z1 - z0) * fz, z1)
+            cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
+        mb.box((cx, WALL_T / 2 + rng.uniform(-0.01, 0.01), cz),
+               (x1 - x0, WALL_T, z1 - z0), "M_Plaster", jitter=0.012)
+
+    ztops = []
+    for b in range(bays):
+        bx0 = xs + b * BAY
+        ztop = 0.0
+        for f in range(top[b]):
+            z0 = f * FH
+            partial = (f == top[b] - 1) and top[b] < floors
+            zc = FH * (rng.uniform(0.45, 1.0) if partial else 1.0)
+            ztop = z0 + zc
+            sill, wh = (0.25, 2.35) if (f == 0 and b % 2 == 0) else (0.95, 1.6)
+            wx0, wx1 = bx0 + PIER, bx0 + BAY - PIER
+            piece(bx0, bx0 + PIER, z0, z0 + zc)
+            piece(bx0 + BAY - PIER, bx0 + BAY, z0, z0 + zc)
+            piece(wx0, wx1, z0, z0 + min(sill, zc))
+            if zc > sill + wh:
+                piece(wx0, wx1, z0 + sill + wh, z0 + zc)
+            # cadre de fenêtre + éclats de verre
+            wcx, wcz = (wx0 + wx1) / 2, z0 + sill + wh / 2
+            d = sqrt((wcx - hole_x) ** 2 + (wcz - hole_z) ** 2) / hole_R
+            if d > 0.95 and zc > sill + wh * 0.6 and rng.random() < 0.85:
+                t, ww = 0.06, wx1 - wx0
+                full = zc >= sill + wh
+                mb.box((wcx, 0.22, z0 + sill + t / 2), (ww, 0.07, t), "M_Frame")
+                if full:
+                    mb.box((wcx, 0.22, z0 + sill + wh - t / 2), (ww, 0.07, t), "M_Frame")
+                mb.box((wx0 + t / 2, 0.22, wcz), (t, 0.07, wh if full else wh * 0.6), "M_Frame")
+                mb.box((wx1 - t / 2, 0.22, wcz), (t, 0.07, wh if full else wh * 0.6), "M_Frame")
+                if full and rng.random() < 0.6:
+                    mb.box((wcx, 0.22, wcz), (0.05, 0.07, wh), "M_Frame")
+                for _ in range(rng.randint(0, 3)):
+                    cxs = rpick(rng, (wx0 + t, wx1 - t))
+                    sgn = 1 if cxs < wcx else -1
+                    zt = z0 + sill + wh - t if full else z0 + sill + wh * 0.6
+                    mb.poly([(cxs, 0.22, zt), (cxs + sgn * rng.uniform(0.15, 0.45), 0.22, zt),
+                             (cxs + sgn * rng.uniform(0.02, 0.12), 0.22, zt - rng.uniform(0.25, 0.7))],
+                            "M_Glass")
+        ztops.append(ztop)
+        # dalles intérieures (certaines effondrées), mur du fond, colonnes
+        for f in range(1, top[b] + 1):
+            zz = f * FH
+            if f == top[b] and top[b] < floors and rng.random() < 0.7:
+                a = rng.uniform(8, 38)
+                with mb.frame(loc=(bx0 + BAY / 2, WALL_T, zz), rot=(-radians(a), 0, 0)):
+                    mb.box((0, (DEPTH - WALL_T) / 2, -0.11), (BAY - 0.04, DEPTH - WALL_T, 0.22),
+                           "M_Concrete", jitter=0.02)
+                    for _ in range(rng.randint(2, 4)):
+                        x = rng.uniform(-BAY / 2 + 0.2, BAY / 2 - 0.2)
+                        mb.tube([(x, DEPTH - WALL_T - 0.05, -0.11),
+                                 (x, DEPTH - WALL_T + 0.3, -0.12 - rng.uniform(0, 0.15))],
+                                [0.008, 0.008], "M_RustMetal", sides=4)
+            else:
+                mb.box((bx0 + BAY / 2, WALL_T + (DEPTH - WALL_T) / 2, zz - 0.11),
+                       (BAY - 0.04, DEPTH - WALL_T, 0.22), "M_Concrete", jitter=0.012)
+        for f in range(top[b]):
+            if rng.random() < 0.85:
+                mb.box((bx0 + BAY / 2, DEPTH, f * FH + FH / 2), (BAY, 0.3, FH), "M_Interior")
+            if b % 2 == 0:
+                mb.box((bx0 + BAY / 2, 3.6, f * FH + FH / 2), (0.4, 0.4, FH), "M_Concrete")
+        if top[b] < floors:                          # ferraillage apparent
+            for _ in range(rng.randint(2, 4)):
+                x, y = bx0 + rng.uniform(0.1, BAY - 0.1), rng.uniform(0.08, 0.34)
+                L = rng.uniform(0.4, 1.1)
+                mb.tube([(x, y, ztops[b] - 0.05), (x + rng.uniform(-0.1, 0.1), y, ztops[b] + L * 0.6),
+                         (x + rng.uniform(-0.45, 0.45), y + rng.uniform(-0.15, 0.15), ztops[b] + L)],
+                        [0.009, 0.009, 0.008], "M_RustMetal", sides=4)
+    for sx in (xs, xs + W):                          # murs pignons
+        b = 0 if sx == xs else bays - 1
+        for f in range(top[b]):
+            mb.box((sx, DEPTH / 2, f * FH + FH / 2), (0.36, DEPTH, FH), "M_Plaster", jitter=0.01)
+    mb.box((0, DEPTH / 2, -0.10), (W, DEPTH, 0.2), "M_DarkConcrete")
+    # gravats au pied de la brèche
+    for _ in range(34):
+        s = rng.uniform(0.12, 0.62)
+        cx = hole_x + rng.gauss(0, 1.8)
+        cx = max(xs, min(xs + W, cx))
+        mb.box((cx, -rng.uniform(0.3, 3.4), 0.15 + s * 0.4), (s, s * rng.uniform(0.6, 1.4), s * 0.7),
+               rpick(rng, ("M_Concrete", "M_Plaster", "M_Concrete", "M_DarkConcrete")),
+               rot=(rng.uniform(-0.6, 0.6), rng.uniform(-0.6, 0.6), rng.uniform(0, pi)), jitter=s * 0.15)
+    for _ in range(26):                              # briques isolées
+        mb.box((hole_x + rng.gauss(0, 2.2), -rng.uniform(0.2, 3.6), 0.17),
+               (0.22, 0.105, 0.07), "M_Plaster",
+               rot=(rng.uniform(-0.4, 0.4), rng.uniform(-0.4, 0.4), rng.uniform(0, pi)))
+    mb.box((hole_x + 0.6, -1.3, 0.75), (2.2, 0.22, 1.3), "M_Concrete",
+           rot=(radians(-52), 0, radians(rng.uniform(-12, 12))), jitter=0.015)   # dalle appuyée
+    return mb.to_object(name, col, origin="zero", smooth=38, bevel=0.012, loc=loc,
+                        rot=(0, 0, rot_z))
+
+
+# ------------------------------------------------------------- VOITURES -----
+CAR_ST = [(-2.20, 0.70, 0.64, 0.58, 0.42, 0.30), (-2.06, 0.84, 0.74, 0.68, 0.44, 0.28),
+          (-1.40, 0.91, 0.90, 0.82, 0.46, 0.28), (-0.60, 0.92, 0.97, 0.88, 0.46, 0.28),
+          (0.40, 0.92, 0.93, 0.86, 0.46, 0.28), (1.40, 0.92, 0.93, 0.86, 0.46, 0.28),
+          (1.95, 0.90, 0.97, 0.88, 0.46, 0.28), (2.20, 0.84, 0.90, 0.82, 0.44, 0.30)]
+
+
+def build_car(col, name, loc, rot_z, paint, rng, flipped=False, tilt=(0.0, 0.0)):
+    mb = MeshBuilder(rng)
+    seed = rng.uniform(0, 100)
+
+    def dent(p):
+        n = mnoise.noise(Vector((p.x * 1.3 + seed, p.y * 1.3, p.z * 1.3)))
+        q = p.copy()
+        q.z += n * 0.05
+        q.x += n * 0.03
+        if p.y < -1.3:                               # capot froissé
+            f = (-1.3 - p.y) / 0.9
+            q.y += 0.30 * f * (0.6 + 0.4 * n)
+            q.z -= 0.10 * f
+        if p.y > 1.9:
+            q.y -= 0.10 * (p.y - 1.9) / 0.3
+        return q
+
+    rings = []
+    for (y, hw, zt, zs, zl, zb) in CAR_ST:
+        pts = [(hw * 0.62, zt), (hw, zs), (hw, zl), (hw * 0.82, zb),
+               (-hw * 0.82, zb), (-hw, zl), (-hw, zs), (-hw * 0.62, zt)]
+        rings.append([dent(Vector((x, y, z))) for x, z in pts])
+    mb.loft(rings, paint, True, True)
+    # toit enfoncé + montants (vitres absentes)
+    mb.box((0, 0.63, 1.40), (1.50, 1.52, 0.07), paint, rot=(radians(1.5), 0, radians(1.5)),
+           jitter=0.02)
+    for sx in (-1, 1):
+        for (a, b2) in (((0.80, -0.58, 0.93), (0.68, -0.12, 1.38)),
+                        ((0.86, 0.50, 0.93), (0.71, 0.50, 1.38)),
+                        ((0.86, 1.22, 0.93), (0.68, 1.38, 1.38))):
+            mb.tube([(sx * a[0], a[1], a[2]), (sx * b2[0], b2[1], b2[2])], [0.034, 0.030],
+                    paint, sides=6)
+    mb.box((0, -0.12, 1.38), (1.36, 0.05, 0.05), paint)
+    mb.box((0, 1.38, 1.38), (1.36, 0.05, 0.05), paint)
+    # habitacle visible par les vitres cassées
+    for sx in (-1, 1):
+        mb.box((sx * 0.38, 0.28, 1.01), (0.46, 0.50, 0.13), "M_CarSeat", jitter=0.01)
+        mb.box((sx * 0.38, 0.62, 1.18), (0.46, 0.11, 0.42), "M_CarSeat",
+               rot=(radians(rng.uniform(-14, 6)), 0, 0))
+    mb.box((0, 1.30, 1.01), (1.55, 0.5, 0.13), "M_CarSeat")
+    mb.box((0, 1.60, 1.18), (1.55, 0.11, 0.42), "M_CarSeat")
+    mb.box((0, -0.45, 1.05), (1.70, 0.36, 0.20), "M_CarDark")
+    mb.torus((-0.38, -0.30, 1.12), 0.17, 0.016, "M_CarDark", axis=(0, -0.5, 0.85), nmaj=12, nmin=4)
+    # pare-chocs, phares, rétro, antenne, échappement, plaque
+    mb.box((0.06, -2.24, 0.42), (1.74, 0.18, 0.20), "M_CarDark",
+           rot=(radians(rng.uniform(-3, 3)), 0, radians(rng.uniform(4, 11))), jitter=0.01)
+    mb.box((0, 2.26, 0.40), (1.74, 0.16, 0.18), "M_CarDark")
+    for sx in (-1, 1):
+        mb.box((sx * 0.62, -2.15, 0.70), (0.30, 0.07, 0.16), "M_Glass")
+        mb.box((sx * 0.62, 2.18, 0.72), (0.30, 0.06, 0.14), "M_CarRed" if paint != "M_CarRed" else "M_Blood")
+    mb.box((0.96, -0.20, 1.00), (0.08, 0.16, 0.12), "M_CarDark", rot=(0, 0, radians(-20)))
+    mb.tube([(0.70, 1.90, 0.97), (0.72, 1.88, 1.5), (0.95, 1.8, 1.9)], [0.006, 0.006, 0.005],
+            "M_Chrome", sides=4)
+    mb.tube([(0.5, 2.0, 0.30), (0.5, 2.45, 0.16)], [0.045, 0.045], "M_RustMetal", sides=8)
+    mb.box((0, 2.355, 0.56), (0.50, 0.012, 0.13), "M_Frame")
+    # passages de roue (arcs sombres) + moyeux/disques : roues manquantes
+    for sx in (-1, 1):
+        for wy in (-1.30, 1.35):
+            pts = [(sx * (0.92 + 0.006), wy + 0.32 * cos(a), 0.45 + 0.32 * sin(a))
+                   for a in [k * pi / 8 for k in range(9)]]
+            mb.poly(pts if sx > 0 else list(reversed(pts)), "M_CarDark")
+            mb.tube([(sx * 0.72, wy, 0.34), (sx * 0.90, wy, 0.34)], [0.11, 0.11], "M_RustMetal", sides=8)
+            mb.tube([(sx * 0.86, wy, 0.34), (sx * 0.88, wy, 0.34)], [0.17, 0.17], "M_Frame", sides=12)
+    # éclats de verre au sol et pare-brise brisé
+    for sx in (-1, 1):
+        mb.poly([(sx * 0.78, -0.55, 0.95), (sx * 0.78 - sx * 0.30, -0.45, 0.95 + 0.25),
+                 (sx * 0.70, -0.30, 0.95 + 0.05)], "M_Glass")
+    # inclinaison générale (affaissé sur les disques) ; retourné = sur le toit
+    M = (Matrix.Rotation(tilt[0], 4, "X") @ Matrix.Rotation(tilt[1], 4, "Y"))
+    if flipped:
+        mb.transform_all(Matrix.Rotation(pi, 4, "Y") @ M)
+        lo, _hi = mb.bounds()
+        mb.transform_all(Matrix.Translation((0, 0, -lo.z)))      # pose sur le toit
+    else:
+        mb.transform_all(Matrix.Translation((0, 0, -0.14)) @ M)  # affaissée sur les disques
+    # éclats de verre posés au sol (ajoutés APRÈS l'inclinaison pour rester à Z=0)
+    for _ in range(14):
+        cx, cy = rng.uniform(-1.4, 1.4), rng.uniform(-2.2, 2.4)
+        s_ = rng.uniform(0.03, 0.10)
+        mb.poly([(cx, cy, 0.012), (cx + s_, cy + s_ * 0.4, 0.012), (cx + s_ * 0.3, cy + s_, 0.012)],
+                "M_Glass")
+    return mb.to_object(name, col, origin="bottom", smooth=42, bevel=0.012, loc=loc,
+                        rot=(0, 0, rot_z))
+
+
+# ------------------------------------------------- BARILS / BARRICADES ------
+BARREL_PROFILE = [(0.255, 0.0), (0.275, 0.03), (0.275, 0.20), (0.262, 0.22), (0.275, 0.24),
+                  (0.275, 0.62), (0.262, 0.64), (0.275, 0.66), (0.275, 0.84), (0.255, 0.87),
+                  (0.235, 0.87)]
+
+
+def build_barrel(col, name, loc, rot_z, mat, rng, tipped=False, open_top=False):
+    mb = MeshBuilder(rng)
+    if tipped:
+        mb.lathe((0, 0.43, 0.275), BARREL_PROFILE, mat, sides=12, jitter=0.012, rot=(pi / 2, 0, 0))
+    else:
+        mb.lathe((0, 0, 0), BARREL_PROFILE, mat, sides=12, cap_top=not open_top, jitter=0.012)
+    if open_top:
+        mb.disc((0, 0, 0.78), 0.23, 0.23, "M_Ember", sides=12)
+    return mb.to_object(name, col, origin="bottom", smooth=45, bevel=0.006, loc=loc,
+                        rot=(0, 0, rot_z))
+
+
+def build_flames(col, name, loc, rng):
+    mb = MeshBuilder(rng)
+    for k in range(8):
+        a, r = rng.uniform(0, 2 * pi), rng.uniform(0, 0.16)
+        base = Vector((r * cos(a), r * sin(a), 0.80))
+        h = rng.uniform(0.5, 1.15)
+        tip = base + Vector((rng.uniform(-0.12, 0.12), rng.uniform(-0.12, 0.12), h))
+        mb.cone(base, tip, rng.uniform(0.06, 0.11), "M_Flame", sides=6)
+        mb.cone(base, base + (tip - base) * 0.55, 0.045, "M_FlameCore", sides=5)
+    return mb.to_object(name, col, origin="zero", smooth=80, loc=loc)
+
+
+def build_jersey(col, name, loc, rot_z, rng):
+    mb = MeshBuilder(rng)
+    prof = [(-0.30, 0.0), (0.30, 0.0), (0.25, 0.20), (0.11, 0.72), (-0.11, 0.72), (-0.25, 0.20)]
+    rings = []
+    for i, x in enumerate((-1.5, -0.5, 0.5, 1.5)):
+        ring = []
+        for (y, z) in prof:
+            j = Vector((rng.uniform(-0.01, 0.01), rng.uniform(-0.01, 0.01), rng.uniform(-0.01, 0.01)))
+            zz = z - (rng.uniform(0.06, 0.20) if (i == 3 and z > 0.5) else 0.0)   # coin éclaté
+            ring.append(Vector((x, y, zz)) + j)
+        rings.append(ring)
+    mb.loft(rings, "M_Concrete", True, True)
+    for _ in range(3):
+        y = rng.uniform(-0.08, 0.08)
+        mb.tube([(1.45, y, 0.60), (1.62, y + rng.uniform(-0.05, 0.05), 0.66 + rng.uniform(0, 0.12))],
+                [0.008, 0.008], "M_RustMetal", sides=4)
+    return mb.to_object(name, col, origin="bottom", smooth=40, bevel=0.012, loc=loc, rot=(0, 0, rot_z))
+
+
+def build_sandbags(col, name, loc, rot_z, rng, length=6, rows=3):
+    mb = MeshBuilder(rng)
+    for r in range(rows):
+        for k in range(length - (r % 2)):
+            x = (k + 0.5 * (r % 2)) * 0.58 - length * 0.29
+            mb.blob((x + rng.uniform(-0.02, 0.02), rng.uniform(-0.02, 0.02), 0.12 + r * 0.205),
+                    (0.31, 0.175, 0.105), "M_Sandbag", rot=(0, 0, rng.uniform(-0.12, 0.12)),
+                    sub=2, jitter=0.010)
+    return mb.to_object(name, col, origin="bottom", smooth=70, loc=loc, rot=(0, 0, rot_z))
+
+
+# ------------------------------------------------------------- ACCESSOIRES ---
+def build_lamp(col, name, loc, rot_z, rng, lean=0.0, fallen=False):
+    mb = MeshBuilder(rng)
+    mb.box((0, 0, 0.04), (0.34, 0.34, 0.08), "M_Lamp")
+    mb.tube([(0, 0, 0.08), (0, 0, 5.8)], [0.085, 0.055], "M_Lamp", sides=8)
+    mb.tube([(0, 0, 5.75), (0, -0.30, 6.12), (0, -1.2, 6.30), (0, -1.95, 6.20)],
+            [0.05, 0.045, 0.04, 0.04], "M_Lamp", sides=6)
+    mb.box((0, -2.05, 6.12), (0.30, 0.75, 0.13), "M_Lamp")
+    mb.box((0, -2.05, 6.04), (0.24, 0.62, 0.02), "M_Glass")
+    ang = pi / 2 * 0.93 if fallen else lean
+    if ang:
+        mb.transform_all(Matrix.Rotation(ang, 4, "X"))
+    return mb.to_object(name, col, origin="zero", smooth=45, loc=loc, rot=(0, 0, rot_z))
+
+
+def build_dumpster(col, name, loc, rot_z, rng):
+    mb = MeshBuilder(rng)
+    mb.box((0, 0, 0.75), (1.9, 0.95, 1.0), "M_Dumpster", btaper=(0.94, 0.9), jitter=0.01)
+    mb.box((0, 0, 0.30), (1.8, 0.9, 0.12), "M_Frame")
+    with mb.frame(loc=(0, 0.48, 1.25), rot=(radians(-rng.uniform(40, 75)), 0, 0)):
+        mb.box((0, -0.5, 0.02), (1.95, 1.0, 0.06), "M_Dumpster", jitter=0.01)
+    for sx in (-0.8, 0.8):
+        mb.tube([(sx - 0.03, -0.38, 0.14), (sx + 0.03, -0.38, 0.14)], [0.07, 0.07], "M_Rubber", sides=8)
+    for _ in range(5):
+        mb.blob((rng.uniform(-0.7, 0.7), rng.uniform(-0.2, 0.2), 1.28), (0.26, 0.24, 0.18),
+                "M_Trash", sub=1, jitter=0.03)
+    return mb.to_object(name, col, origin="bottom", smooth=40, bevel=0.01, loc=loc, rot=(0, 0, rot_z))
+
+
+def build_cone(col, name, loc, rot_z, rng, tipped=False):
+    mb = MeshBuilder(rng)
+    mb.box((0, 0, 0.015), (0.42, 0.42, 0.03), "M_Cone")
+    mb.cone((0, 0, 0.03), (0, 0, 0.72), 0.17, "M_Cone", sides=10)
+    if tipped:
+        mb.transform_all(Matrix.Rotation(radians(rng.uniform(70, 90)), 4, "X"))
+    return mb.to_object(name, col, origin="bottom", smooth=60, loc=loc, rot=(0, 0, rot_z))
+
+
+def build_sign(col, name, loc, rot_z, rng):
+    mb = MeshBuilder(rng)
+    mb.tube([(0, 0, 0), (0, 0, 2.3)], [0.03, 0.03], "M_Lamp", sides=6)
+    with mb.frame(loc=(0, -0.05, 2.15), rot=(radians(rng.uniform(-8, 12)), 0, 0)):
+        oct_ = [(0.32 * cos(pi / 8 + k * pi / 4), 0, 0.32 * sin(pi / 8 + k * pi / 4)) for k in range(8)]
+        mb.poly(list(reversed(oct_)), "M_BarrelRed")
+        mb.poly([(p[0] * 0.8, -0.004, p[2] * 0.8) for p in reversed(oct_)], "M_RoadWhite")
+        mb.poly([(p[0] * 0.7, -0.006, p[2] * 0.7) for p in reversed(oct_)], "M_BarrelRed")
+    return mb.to_object(name, col, origin="bottom", smooth=40, loc=loc, rot=(0, 0, rot_z))
+
+
+def build_tire(col, name, loc, rot_z, rng, flat=True):
+    mb = MeshBuilder(rng)
+    ax = (0, 0, 1) if flat else (0, 1, 0)
+    mb.torus((0, 0, 0.13 if flat else 0.46), 0.30, 0.13, "M_Rubber", axis=ax, nmaj=16, nmin=7)
+    return mb.to_object(name, col, origin="bottom", smooth=60, loc=loc, rot=(0, 0, rot_z))
+
+
+def build_trash(col, name, loc, rng):
+    mb = MeshBuilder(rng)
+    for _ in range(rng.randint(3, 6)):
+        mb.blob((rng.uniform(-0.5, 0.5), rng.uniform(-0.4, 0.4), 0.16), (0.30, 0.26, 0.20),
+                "M_Trash", rot=(0, 0, rng.uniform(0, pi)), sub=1, jitter=0.04)
+    return mb.to_object(name, col, origin="bottom", smooth=70, loc=loc)
+
+
+# =============================================================================
+#  SCÈNE : monde, brume, lumières, caméras, moteur de rendu
+# =============================================================================
+def setup_world():
+    sc = bpy.context.scene
+    w = bpy.data.worlds.get("TLS_World") or bpy.data.worlds.new("TLS_World")
+    sc.world = w
+    try:
+        w.use_nodes = True
+    except Exception:
+        pass
+    nt = w.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    L = nt.links.new
+    L(tc.outputs["Generated"], sep.inputs["Vector"])
+    L(sep.outputs["Z"], mr.inputs["Value"])
+    mr.inputs["From Min"].default_value = -0.25
+    mr.inputs["From Max"].default_value = 1.0
+    L(mr.outputs["Result"], ramp.inputs["Fac"])
+    stops = [(0.0, "#050506"), (0.19, "#1d1612"), (0.23, "#d9783a"), (0.32, "#9a8574"),
+             (0.55, "#3a4658"), (1.0, "#0c121c")]
+    cr = ramp.color_ramp
+    cr.elements[1].position = stops[-1][0]
+    cr.elements[0].position = stops[0][0]
+    cr.elements[0].color = srgb(stops[0][1])
+    cr.elements[1].color = srgb(stops[-1][1])
+    for pos, c in stops[1:-1]:
+        cr.elements.new(pos).color = srgb(c)
+    L(ramp.outputs["Color"], bg.inputs["Color"])
+    bg.inputs["Strength"].default_value = 0.9
+    L(bg.outputs["Background"], out.inputs["Surface"])
+    try:                                              # brume volumétrique
+        vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+        vol.inputs["Density"].default_value = 0.010
+        vol.inputs["Color"].default_value = srgb("#b9a79a")
+        vol.inputs["Anisotropy"].default_value = 0.35
+        L(vol.outputs["Volume"], out.inputs["Volume"])
+    except Exception:
+        pass
+
+
+def add_light(col, name, kind, loc, energy, color, rot=None, size=None, angle=None,
+              target=None, flicker=None):
+    d = bpy.data.lights.new(name, kind)
+    d.energy = energy
+    d.color = color
+    if size is not None:
+        if kind == "AREA":
+            d.shape, d.size = "RECTANGLE", size[0]
+            d.size_y = size[1]
+        else:
+            d.shadow_soft_size = size
+    if angle is not None:
+        d.angle = angle
+    o = bpy.data.objects.new(name, d)
+    col.objects.link(o)
+    o.location = loc
+    if target is not None:
+        o.rotation_euler = (Vector(target) - Vector(loc)).to_track_quat("-Z", "Y").to_euler()
+    elif rot is not None:
+        o.rotation_euler = rot
+    if flicker:
+        try:
+            drv = d.driver_add("energy").driver
+            drv.type = "SCRIPTED"
+            drv.expression = "%f + %f*sin(frame*0.83)*sin(frame*0.31+1.3)" % (energy, flicker)
+        except Exception:
+            pass
+    return o
+
+
+def add_camera(col, name, loc, target, lens, fstop=None, focus=None):
+    cd = bpy.data.cameras.new(name)
+    cd.lens, cd.sensor_width, cd.clip_end = lens, 36.0, 600.0
+    o = bpy.data.objects.new(name, cd)
+    col.objects.link(o)
+    o.location = loc
+    o.rotation_euler = (Vector(target) - Vector(loc)).to_track_quat("-Z", "Y").to_euler()
+    if fstop:
+        cd.dof.use_dof = True
+        cd.dof.aperture_fstop = fstop
+        cd.dof.focus_distance = focus or (Vector(target) - Vector(loc)).length
+    return o
+
+
+def setup_render(player_pos):
+    sc = bpy.context.scene
+    for eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        try:
+            sc.render.engine = eng
+            break
+        except Exception:
+            continue
+    sc.render.resolution_x, sc.render.resolution_y = CFG["RESOLUTION"]
+    sc.render.resolution_percentage = 100
+    for attr, val in (("use_raytracing", True), ("taa_render_samples", 96),
+                      ("taa_samples", 32), ("use_shadows", True), ("use_volumetric_shadows", True)):
+        try:
+            setattr(sc.eevee, attr, val)
+        except Exception:
+            pass
+    try:
+        sc.view_settings.view_transform = "AgX"
+        sc.view_settings.exposure = 0.3
+    except Exception:
+        pass
+    sc.render.filepath = CFG["OUTPUT_FILE"]
+
+
+def setup_viewport(cam_obj):
+    scr = bpy.context.screen
+    if scr is None:
+        return
+    for area in scr.areas:
+        if area.type == "VIEW_3D":
+            for sp in area.spaces:
+                if sp.type == "VIEW_3D":
+                    sp.shading.type = "MATERIAL"
+                    sp.clip_end = 600.0
+                    try:
+                        sp.region_3d.view_perspective = "CAMERA"
+                    except Exception:
+                        pass
+
+
+# =============================================================================
+#  PLACEMENT DE LA HORDE
+# =============================================================================
+def place_zombies(n, rng, avoid, player):
+    pts, tries = [], 0
+    min_d = 1.25
+    while len(pts) < n and tries < 12000:
+        tries += 1
+        if tries % 3000 == 0:
+            min_d *= 0.9
+        y = -(5.5 + 33.0 * rng.random() ** 1.2)
+        x = rng.uniform(-4.6, 4.6)
+        if any(sqrt((x - px) ** 2 + (y - py) ** 2) < min_d for px, py in pts):
+            continue
+        if any(sqrt((x - ax) ** 2 + (y - ay) ** 2) < ar for ax, ay, ar in avoid):
+            continue
+        pts.append((x, y))
+    return pts
+
+
+def apply_scales(objs):
+    """transform_apply(scale) sur tous les objets (les échelles valent déjà 1)."""
+    try:
+        meshes = [o for o in objs if o and o.type == "MESH"]
+        bpy.context.view_layer.update()            # synchronise les nouveaux objets
+        for o in bpy.context.view_layer.objects:
+            if o is not None:
+                o.select_set(False)
+        for o in meshes:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = meshes[0]
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        for o in meshes:
+            o.select_set(False)
+    except Exception as e:
+        print("  (info) transform_apply ignoré :", e)
+
+
+# =============================================================================
+#  PROGRAMME PRINCIPAL
+# =============================================================================
+def main():
+    t0 = time.time()
+    rng = random.Random(CFG["SEED"])
+    print("\n" + "=" * 64)
+    print("  🧟 THE LAST SURVIVOR — génération des assets (Blender %s)" % bpy.app.version_string)
+    print("=" * 64)
+    if CFG["CLEAR_SCENE"]:
+        clear_scene()
+    build_materials()
+    print("[1/6] %d matériaux procéduraux créés" % len(MATS))
+
+    c_player = make_collection("Player_Base")
+    c_zomb = make_collection("Zombies_Prop")
+    c_env = make_collection("Environment_Ruins")
+    c_light = make_collection("Scene_Lighting")
+    created = []
+
+    # ---- joueur
+    PLAYER = Vector((0.8, 1.9, 0.0))
+    root, parts = build_player(c_player)
+    root.location = PLAYER
+    root.rotation_euler = (0, 0, -radians(14))
+    created += parts
+    print("[2/6] Player_Base : %d objets (racine + corps, gilet, keffieh, fusil)" % (len(parts) + 1))
+
+    # ---- environnement
+    avoid = []
+    env, zfn = build_street(c_env, rng)
+    created += env
+    for i, (cy, bays, fl) in enumerate([(0.0, 6, 4), (-19.0, 6, 5), (-38.0, 7, 4)]):
+        created.append(build_building(c_env, "Building_Left_%d" % (i + 1), (-9.2, cy, 0),
+                                      radians(90), bays, fl, rng))
+    for i, (cy, bays, fl) in enumerate([(-3.0, 5, 4), (-21.0, 6, 3), (-40.0, 6, 5)]):
+        created.append(build_building(c_env, "Building_Right_%d" % (i + 1), (9.2, cy, 0),
+                                      radians(-90), bays, fl, rng))
+    created.append(build_building(c_env, "Building_End_Street", (0.0, -58.0, 0), pi, 11, 5, rng))
+    cars = [("Car_Wreck_Red", (-2.9, -9.4), 0.45, "M_CarRed", False, (0.02, -0.03)),
+            ("Car_Wreck_Blue_Flipped", (3.3, -19.0), -0.6, "M_CarBlue", True, (0, 0)),
+            ("Car_Wreck_Burnt", (-3.5, -28.5), 0.2, "M_CarBurnt", False, (-0.02, 0.04)),
+            ("Car_Wreck_White", (3.6, -35.0), 1.2, "M_CarWhite", False, (0.03, 0.02))]
+    for nm, (x, y), rz, paint, flip, tl in cars:
+        created.append(build_car(c_env, nm, (x, y, 0), rz, paint, rng, flip, tl))
+        avoid.append((x, y, 3.0))
+
+    # barricade devant le joueur
+    created.append(build_jersey(c_env, "Barrier_Concrete_01", (-3.0, -0.6, 0), 0.12, rng))
+    created.append(build_jersey(c_env, "Barrier_Concrete_02", (-0.1, -0.9, 0), -0.08, rng))
+    created.append(build_sandbags(c_env, "Sandbag_Wall", (3.1, -0.4, 0), 0.06, rng))
+    created.append(build_barrel(c_env, "Barrel_Red_01", (-4.6, 0.3, 0), 0.0, "M_BarrelRed", rng))
+    created.append(build_barrel(c_env, "Barrel_Blue_02", (-5.1, -0.5, 0), 1.0, "M_BarrelBlue", rng))
+    created.append(build_barrel(c_env, "Barrel_Green_Tipped", (4.7, 1.0, 0), 0.5, "M_BarrelGreen", rng, tipped=True))
+    created.append(build_barrel(c_env, "Barrel_Fire_01", (-2.1, 1.6, 0), 0.0, "M_BarrelRed", rng, open_top=True))
+    created.append(build_flames(c_env, "Fire_Flames_01", (-2.1, 1.6, 0), rng))
+    created.append(build_barrel(c_env, "Barrel_Fire_02", (4.8, -14.5, 0), 0.0, "M_BarrelBlue", rng, open_top=True))
+    created.append(build_flames(c_env, "Fire_Flames_02", (4.8, -14.5, 0), rng))
+    created.append(build_tire(c_env, "Tire_01", (3.8, -2.2, 0), 0.4, rng))
+    created.append(build_tire(c_env, "Tire_02", (-4.2, -3.2, 0), 1.1, rng, flat=False))
+    for i, (x, y, tp) in enumerate([(-1.2, -3.5, False), (1.0, -4.3, True), (2.8, -5.2, False),
+                                    (-3.4, -6.3, True), (0.4, -7.2, False)]):
+        created.append(build_cone(c_env, "Traffic_Cone_%02d" % (i + 1), (x, y, 0), rng.uniform(0, 6.28), rng, tp))
+    created.append(build_dumpster(c_env, "Dumpster_01", (7.3, -8.5, 0.16), pi / 2, rng))
+    created.append(build_dumpster(c_env, "Dumpster_02", (-7.2, 6.0, 0.16), -pi / 2 + 0.1, rng))
+    for i, (x, y, lean, fall, rz) in enumerate([(6.3, 4.5, 0.05, False, 0), (-6.3, -6.0, 0.30, False, 0),
+                                                (6.3, -13.0, 0.04, False, 0), (-6.3, -21.0, 0, True, pi / 2),
+                                                (6.3, -29.0, 0.10, False, 0), (-6.3, -34.0, 0.03, False, 0)]):
+        created.append(build_lamp(c_env, "Street_Lamp_%02d" % (i + 1), (x, y, 0.16), rz, rng, lean, fall))
+    created.append(build_sign(c_env, "Stop_Sign_01", (6.6, 2.5, 0.16), pi, rng))
+    created.append(build_sign(c_env, "Stop_Sign_02", (-6.5, -15.0, 0.16), 0.3, rng))
+    for i in range(7):
+        side = rng.choice((-1, 1))
+        created.append(build_trash(c_env, "Trash_Pile_%02d" % (i + 1),
+                                   (side * rng.uniform(6.2, 8.4), rng.uniform(-40, 8), 0.16), rng))
+    print("[3/6] Environment_Ruins : %d objets (rue, 6 bâtiments, 4 épaves, barricade, props)"
+          % len(c_env.objects))
+
+    # ---- horde
+    n = CFG["ZOMBIE_COUNT"]
+    spots = place_zombies(n, rng, avoid, PLAYER)
+    zs = []
+    for i, (x, y) in enumerate(spots):
+        face = atan2(PLAYER.x - x, -(PLAYER.y - y)) + rng.uniform(-0.5, 0.5)
+        dist = sqrt((PLAYER.x - x) ** 2 + (PLAYER.y - y) ** 2)
+        z = build_zombie(c_zomb, i, (x, y, 0), face, 2 if dist < 16 else 1)
+        zs.append(z)
+    created += zs
+    print("[4/6] Zombies_Prop : %d zombies uniques" % len(zs))
+
+    apply_scales(created)
+
+    # ---- scène : monde / lumières / caméras
+    if CFG["SETUP_RENDER"]:
+        setup_world()
+        add_light(c_light, "Sun_LowDusk", "SUN", (0, 0, 20), 4.2, srgb("#ffa860")[:3],
+                  rot=(radians(80), 0, radians(-24)), angle=radians(2.2))
+        add_light(c_light, "Fill_CoolSky", "AREA", (3.5, 6.5, 4.5), 260.0, srgb("#7aa2ff")[:3],
+                  size=(5.0, 5.0), target=(0.5, 1.5, 1.2))
+        add_light(c_light, "Fire_Light_01", "POINT", (-2.1, 1.6, 1.25), 1100.0, srgb("#ff7a2a")[:3],
+                  size=0.25, flicker=260.0)
+        add_light(c_light, "Fire_Light_02", "POINT", (4.8, -14.5, 1.25), 1400.0, srgb("#ff6a1a")[:3],
+                  size=0.25, flicker=300.0)
+        add_light(c_light, "Rim_Horde", "SPOT", (-1.0, -30.0, 6.0), 9000.0, srgb("#ff9a5a")[:3],
+                  size=0.6, target=(0.0, -14.0, 1.0))
+        cam = add_camera(c_light, "Cam_ThirdPerson", (2.7, 7.6, 1.85), (0.0, -8.0, 1.0),
+                         32.0, fstop=3.5, focus=12.0)
+        add_camera(c_light, "Cam_HeroFront", (-1.6, -2.7, 1.35), (0.8, 1.9, 1.25), 50.0, fstop=2.8, focus=5.0)
+        add_camera(c_light, "Cam_Overview", (14.0, 18.0, 11.0), (0.0, -14.0, 1.5), 28.0)
+        bpy.context.scene.camera = cam
+        setup_render(PLAYER)
+        setup_viewport(cam)
+        if CFG["RENDER_STILL"]:
+            bpy.ops.render.render(write_still=True)
+
+    # ---- bilan
+    def tris(col):
+        return sum(sum(len(p.vertices) - 2 for p in o.data.polygons)
+                   for o in col.all_objects if o.type == "MESH")
+    print("[5/6] Échelles appliquées, origines : pieds (personnages), centre-bas (props)")
+    print("\n" + "=" * 64)
+    print("  ✅ GÉNÉRATION TERMINÉE en %.1f s" % (time.time() - t0))
+    for c in (c_player, c_zomb, c_env):
+        print("   • %-18s %3d objets  %7d triangles" % (c.name, len(c.all_objects), tris(c)))
+    print("   • Matériaux          : %d  (100%% procéduraux, sans texture externe)" % len(MATS))
+    print("   • Caméra active      : Cam_ThirdPerson  (numpad 0)")
+    print("   • Astuce             : changez CFG['SEED'] pour une autre horde")
+    print("=" * 64 + "\n")
+
+
+# =============================================================================
+# =============================================================================
+#   🦴  COUCHE RIG — squelette de 14 os + skinning lisse (sans toucher à la forme)
+#   La géométrie des personnages est EXACTEMENT celle du script d'origine ;
+#   on lui ajoute seulement une armature et des poids de déformation.
+#   Os : hips · spine · chest · head · upper_arm.L/R · forearm.L/R ·
+#        thigh.L/R · shin.L/R · foot.L/R        (L = +X, R = -X)
+# =============================================================================
+# =============================================================================
+
+# ---- suivi du groupe (os) de chaque sommet, ajouté au MeshBuilder existant ----
+_orig_mb_init = MeshBuilder.__init__
+_orig_mb_add = MeshBuilder.add
+
+
+def _mb_init(self, rng=None):
+    _orig_mb_init(self, rng)
+    self.vg = []
+    self.group = "root"
+
+
+def _mb_add(self, pts, faces, mat):
+    n0 = len(self.v)
+    _orig_mb_add(self, pts, faces, mat)
+    self.vg.extend([self.group] * (len(self.v) - n0))
+
+
+MeshBuilder.__init__ = _mb_init
+MeshBuilder.add = _mb_add
+
+
+def _tagged(fn, group):
+    """Enveloppe une fonction de modélisation : tout ce qu'elle ajoute reçoit `group`."""
+    def wrapper(mb, *a, **k):
+        old, mb.group = mb.group, group
+        try:
+            return fn(mb, *a, **k)
+        finally:
+            mb.group = old
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
+def _keep_group(fn):
+    def wrapper(mb, *a, **k):
+        old = mb.group
+        try:
+            return fn(mb, *a, **k)
+        finally:
+            mb.group = old
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
+build_body = _keep_group(build_body)
+build_foot = _keep_group(build_foot)
+build_head = _tagged(build_head, "head")
+build_vest = _tagged(build_vest, "torso")
+build_keffiyeh = _tagged(build_keffiyeh, "neck")
+build_rifle = _tagged(build_rifle, "rigid_chest")
+zombie_extras = _tagged(zombie_extras, "torso")
+
+
+# ---- armature -----------------------------------------------------------------
+BONE_ORDER = ["hips", "spine", "chest", "head", "upper_arm.L", "forearm.L", "upper_arm.R",
+              "forearm.R", "thigh.L", "shin.L", "foot.L", "thigh.R", "shin.R", "foot.R"]
+
+
+def make_rig(name, col, S, SK):
+    s = S.get("s", 1.0)
+    U, Mh = SK["U"], SK["Mh"]
+    pel = SK["pelvis"]
+    J = {"hips": (pel, pel + Vector((0, 0, 0.12)), None),
+         "spine": (U(0, 0, 0.12), U(0, 0, 0.32), "hips"),
+         "chest": (U(0, 0, 0.32), U(0, 0, 0.56), "spine"),
+         "head": (U(0, 0, 0.54), Mh @ Vector((0, 0, 0.22)), "chest")}
+    for side in (-1, 1):
+        t = "L" if side > 0 else "R"
+        sh, el, wr = SK["arm"][side]
+        hip, kn, an = SK["leg"][side]
+        yaw = radians(S["feet"][side][3])
+        toe = an + Vector((sin(yaw), -cos(yaw), 0)) * 0.20 + Vector((0, 0, -0.055))
+        J["upper_arm." + t] = (sh, el, "chest")
+        J["forearm." + t] = (el, wr + (wr - el).normalized() * 0.10, "upper_arm." + t)
+        J["thigh." + t] = (hip, kn, "hips")
+        J["shin." + t] = (kn, an, "thigh." + t)
+        J["foot." + t] = (an, toe, "shin." + t)
+    data = bpy.data.armatures.new(name)
+    ob = bpy.data.objects.new(name, data)
+    col.objects.link(ob)
+    bpy.context.view_layer.update()
+    try:
+        if bpy.context.object and bpy.context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        pass
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode="EDIT")
+    bones = {}
+    for bn in BONE_ORDER:
+        h, t, par = J[bn]
+        eb = data.edit_bones.new(bn)
+        eb.head, eb.tail = h * s, t * s
+        d = (eb.tail - eb.head).normalized()
+        xp = Vector((1, 0, 0)) - d * d.x
+        if xp.length < 0.2:
+            xp = Vector((0, 1, 0)) - d * d.y
+        xp.normalize()
+        eb.align_roll(xp.cross(d))                   # axe X local = axe X du personnage
+        if par:
+            eb.parent = data.edit_bones[par]
+        bones[bn] = (eb.head.copy(), eb.tail.copy())
+    bpy.ops.object.mode_set(mode="OBJECT")
+    data.display_type = "STICK"
+    for pb in ob.pose.bones:
+        pb.rotation_mode = "XYZ"
+    return ob, bones
+
+
+# ---- skinning lisse par capsules (mélange 50/50 au niveau des articulations) --
+def _chains():
+    c = {"torso": (["hips", "spine", "chest", "head"], False), "neck": (["chest", "head"], False),
+         "head": (["head"], False), "rigid_chest": (["chest"], False)}
+    for t in "LR":
+        c["arm." + t] = (["chest", "upper_arm." + t, "forearm." + t], True)
+        c["leg." + t] = (["hips", "thigh." + t, "shin." + t], True)
+        c["foot." + t] = (["shin." + t, "foot." + t], True)
+    return c
+
+
+CHAINS = _chains()
+
+
+def _smooth(x):
+    x = max(0.0, min(1.0, x))
+    return x * x * (3 - 2 * x)
+
+
+def skin_weights(group, p, bones):
+    chain, anchored = CHAINS.get(group, (["hips", "spine", "chest", "head"], False))
+    best = None
+    for i in range(1 if anchored else 0, len(chain)):
+        h, t = bones[chain[i]]
+        ab = t - h
+        tt = max(0.0, min(1.0, (p - h).dot(ab) / max(ab.length_squared, 1e-9)))
+        d = (p - (h + ab * tt)).length
+        if best is None or d < best[0]:
+            best = (d, i, tt)
+    _d, i, tt = best
+    w = {chain[i]: 1.0}
+    if tt < 0.35 and i - 1 >= 0:
+        a = 0.5 * _smooth(1 - tt / 0.35)
+        w = {chain[i - 1]: a, chain[i]: 1 - a}
+    elif tt > 0.65 and i + 1 < len(chain):
+        a = 0.5 * _smooth((tt - 0.65) / 0.35)
+        w = {chain[i + 1]: a, chain[i]: 1 - a}
+    return w
+
+
+def to_rigged_object(mb, name, col, rig, bones, smooth=48):
+    obj = mb.to_object(name, col, origin="zero", smooth=smooth)
+    buckets = {}
+    for i, (g, p) in enumerate(zip(mb.vg, mb.v)):
+        for bn, w in skin_weights(g, p, bones).items():
+            wq = round(w * 20) / 20
+            if wq > 0:
+                buckets.setdefault((bn, wq), []).append(i)
+    for (bn, w), idx in buckets.items():
+        vgrp = obj.vertex_groups.get(bn) or obj.vertex_groups.new(name=bn)
+        vgrp.add(idx, w, "REPLACE")
+    md = obj.modifiers.new("Armature", "ARMATURE")
+    md.object = rig
+    obj.parent = rig
+    return obj
+
+
+# ---- constructeurs riggés (même géométrie que build_player / build_zombie) ----
+_static_build_player, _static_build_zombie = build_player, build_zombie
+
+
+def build_player(col):
+    """Joueur : armature « Player_Root » + Body / TacticalVest / Keffiyeh / AssaultRifle."""
+    S = player_spec()
+    SK = solve_skeleton(S)
+    Mu, U = SK["Mu"], SK["U"]
+    Mr = (Mu @ Matrix.Translation((-0.075, -0.27, 0.43))
+          @ Matrix.Rotation(radians(-3), 4, "X") @ Matrix.Rotation(radians(5), 4, "Z"))
+    grip_r = Mr @ Vector((0, 0.107, -0.087))
+    grip_l = Mr @ Vector((0, -0.25, -0.045))
+    S["arms"] = {}
+    for side, grip in ((-1, grip_r), (1, grip_l)):
+        d = (grip - U(side * 0.215, 0, 0.5)).normalized()
+        S["arms"][side] = dict(mode="ik", pos=grip - d * 0.05, pole=Vector((side * 0.5, 0.35, -1)))
+    solve_arms(S, SK)
+    rig, bones = make_rig("Player_Root", col, S, SK)
+    rng = random.Random(CFG["SEED"] + 7)
+    out = []
+    mb = MeshBuilder(rng)
+    build_body(mb, S, SK, rng)
+    build_head(mb, S, SK, rng)
+    out.append(to_rigged_object(mb, "Player_Body", col, rig, bones, 48))
+    mb = MeshBuilder(rng)
+    build_vest(mb, S, SK)
+    out.append(to_rigged_object(mb, "Player_TacticalVest", col, rig, bones, 40))
+    mb = MeshBuilder(rng)
+    build_keffiyeh(mb, S, SK)
+    out.append(to_rigged_object(mb, "Player_Keffiyeh", col, rig, bones, 60))
+    mb = MeshBuilder(rng)
+    build_rifle(mb, Mr)
+    out.append(to_rigged_object(mb, "Player_AssaultRifle", col, rig, bones, 35))
+    return rig, out
+
+
+def build_zombie(col, idx, loc, rot_z, lod):
+    rng = random.Random(CFG["SEED"] * 1000 + idx * 97 + 13)
+    S = zombie_spec(rng, idx)
+    S["lod"] = lod
+    SK = solve_skeleton(S)
+    solve_arms(S, SK)
+    rig, bones = make_rig("Zombie_%02d_Rig" % (idx + 1), col, S, SK)
+    mb = MeshBuilder(rng)
+    with mb.frame(scale=S["s"]):
+        build_body(mb, S, SK, rng)
+        build_head(mb, S, SK, rng)
+        zombie_extras(mb, S, SK, rng)
+    mesh = to_rigged_object(mb, "Zombie_%02d" % (idx + 1), col, rig, bones, 48)
+    rig.location = Vector(loc)
+    rig.rotation_euler = (0, 0, rot_z)
+    rig["archetype"] = S["arch"]
+    mesh["archetype"] = S["arch"]
+    return mesh
+
+
+def apply_scales(objs):
+    """Les échelles valent déjà 1 : on ne touche qu'aux objets sans parent."""
+    try:
+        meshes = [o for o in objs if o and o.type == "MESH" and o.parent is None]
+        bpy.context.view_layer.update()
+        for o in bpy.context.view_layer.objects:
+            if o is not None:
+                o.select_set(False)
+        for o in meshes:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = meshes[0]
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        for o in meshes:
+            o.select_set(False)
+    except Exception as e:
+        print("  (info) transform_apply ignoré :", e)
+
+
+# =============================================================================
+# =============================================================================
+#   🎮  COUCHE GAMEPLAY — jeu de tir 3ème personne complet
+#   (la forme des modèles ci-dessus n'est PAS modifiée : mêmes personnages, mêmes
+#    zombies, même décor ; on ajoute seulement les règles, la caméra, le HUD)
+#
+#   ┌──────────────────────── COMMANDES ────────────────────────┐
+#   │ Z/W ou ↑  avancer        S ou ↓  reculer                   │
+#   │ Q/A ou ←  gauche         D ou →  droite                    │
+#   │ SOURIS    viser / tourner la caméra                        │
+#   │ CLIC GAUCHE (maintenu)  tirer (automatique)                │
+#   │ CLIC DROIT (maintenu)   viser (zoom + plus précis)         │
+#   │ R  recharger      F  coup de crosse     ESPACE  sauter     │
+#   │ MAJ  courir       P  pause       ENTRÉE  vague suivante /  │
+#   │ rejouer           ÉCHAP  quitter                           │
+#   └────────────────────────────────────────────────────────────┘
+# =============================================================================
+# =============================================================================
+try:
+    import gpu
+    import blf
+    from gpu_extras.batch import batch_for_shader
+    HAS_GPU = True
+except Exception:
+    HAS_GPU = False
+
+try:
+    import aud
+    _AUD = aud.Device()
+except Exception:
+    aud, _AUD = None, None
+
+CFG.update({
+    "AUTO_START": True,         # lance le jeu juste après la génération
+    "FULLSCREEN": True,         # maximise la vue 3D pendant le jeu
+    "VIEWPORT": "MATERIAL",     # "MATERIAL" (beau) | "SOLID" (rapide) | "RENDERED" (cinéma)
+    "DIFFICULTY": "NORMAL",     # "EASY" | "NORMAL" | "HARD"
+    "SOUND": True,              # effets sonores synthétisés
+    "MAG_SIZE": 30,             # chargeur
+    "START_RESERVE": 240,       # munitions de réserve
+})
+
+XMIN, XMAX, YMIN, YMAX = -8.8, 8.8, -52.0, 16.0
+BORE_YAW = radians(19.0)        # décalage fusil/racine du modèle (torsion 14° + 5°)
+GAME = {}
+
+
+# --------------------------------------------------------------------------- utilitaires
+def sfx(kind, vol=0.3):
+    """Effets sonores synthétisés (aucun fichier audio nécessaire)."""
+    if _AUD is None or not CFG.get("SOUND", True):
+        return
+    try:
+        spec = {"shot": ("sawtooth", 140, 0.07), "empty": ("square", 1500, 0.03),
+                "reload": ("square", 420, 0.05), "hit": ("sawtooth", 95, 0.10),
+                "head": ("triangle", 1100, 0.10), "hurt": ("sawtooth", 150, 0.18),
+                "die": ("sine", 70, 0.35), "pick": ("sine", 880, 0.15), "jump": ("sine", 300, 0.08),
+                "melee": ("sawtooth", 80, 0.14)}[kind]
+        snd = getattr(aud.Sound, spec[0])(spec[1]).limit(0, spec[2]).fadeout(0, spec[2]).volume(vol)
+        _AUD.play(snd)
+    except Exception:
+        pass
+
+
+def wrap_pi(a):
+    return (a + pi) % (2 * pi) - pi
+
+
+def ground_z(x, y):
+    t = min(max((abs(x) - 5.35) / 0.3, 0.0), 1.0)          # trottoir surélevé (16 cm)
+    return 0.16 * t * t * (3 - 2 * t)
+
+
+def heading_to(dx, dy):
+    return atan2(dx, -dy)
+
+
+def forward_vec(h):
+    return Vector((sin(h), -cos(h), 0.0))
+
+
+def ray_sphere(o, d, c, r):
+    oc = o - c
+    b = oc.dot(d)
+    disc = b * b - (oc.dot(oc) - r * r)
+    if disc < 0:
+        return None
+    t = -b - sqrt(disc)
+    return t if t > 0.15 else None
+
+
+def build_colliders():
+    """Colliders cylindriques (x, y, rayon, hauteur) déduits des objets du décor."""
+    bpy.context.view_layer.update()
+    col = bpy.data.collections.get("Environment_Ruins")
+    cols = []
+    if col is None:
+        return cols
+    for o in col.objects:
+        if o.type != "MESH":
+            continue
+        n = o.name
+        if not n.startswith(("Car_Wreck", "Barrier_", "Sandbag", "Barrel_", "Dumpster", "Tire_",
+                             "Street_Lamp", "Stop_Sign")):
+            continue
+        bb = [Vector(c) for c in o.bound_box]
+        mn = Vector((min(v.x for v in bb), min(v.y for v in bb), min(v.z for v in bb)))
+        mx = Vector((max(v.x for v in bb), max(v.y for v in bb), max(v.z for v in bb)))
+        size, cen = mx - mn, (mn + mx) / 2
+        mw = o.matrix_world
+        if n.startswith(("Street_Lamp", "Stop_Sign")):
+            if size.z > 2.0:                                # poteau debout seulement
+                cols.append((mw.translation.x, mw.translation.y, 0.18, 6.0))
+            continue
+        if size.z < 0.35:
+            continue
+        top = (mw @ Vector((cen.x, cen.y, mx.z))).z
+        along_x = size.x >= size.y
+        short, long_ = min(size.x, size.y) / 2, max(size.x, size.y)
+        r = max(0.2, short * 0.95)
+        k = max(1, int(math.ceil((long_ - 2 * r) / (r * 1.2))) + 1)
+        for i in range(k):
+            t = 0.0 if k == 1 else -1.0 + 2.0 * i / (k - 1)
+            off = t * (long_ / 2 - r)
+            p = mw @ Vector((cen.x + (off if along_x else 0), cen.y + (0 if along_x else off), cen.z))
+            cols.append((p.x, p.y, r, top))
+    return cols
+
+
+# --------------------------------------------------------------------------- entrées
+class Inputs:
+    def __init__(self):
+        self.down, self.pressed = set(), set()
+
+    def key(self, name, val):
+        if val == "PRESS":
+            if name not in self.down:
+                self.pressed.add(name)
+            self.down.add(name)
+        elif val == "RELEASE":
+            self.down.discard(name)
+
+    def axis(self, neg, pos):
+        return (1.0 if any(k in self.down for k in pos) else 0.0) - \
+               (1.0 if any(k in self.down for k in neg) else 0.0)
+
+
+# --------------------------------------------------------------------------- acteurs
+def setp(pb, x=0.0, y=0.0, z=0.0, loc=None):
+    """Pose un os : rotation Euler locale (X = bascule avant/arrière) + décalage optionnel."""
+    pb.rotation_euler = (x, y, z)
+    pb.location = loc if loc is not None else (0.0, 0.0, 0.0)
+
+
+def posed_matrix(rig, name):
+    """Matrice de pose (espace armature) calculée sans attendre le depsgraph."""
+    b, pb = rig.data.bones[name], rig.pose.bones[name]
+    if b.parent is None:
+        return b.matrix_local @ pb.matrix_basis
+    return posed_matrix(rig, b.parent.name) @ (b.parent.matrix_local.inverted() @ b.matrix_local) @ pb.matrix_basis
+
+
+class Zombie:
+    def __init__(self, rig, diff):
+        self.obj = rig
+        self.pb = {b.name: b for b in rig.pose.bones}
+        self.arch = rig.get("archetype", "reacher")
+        self.diff = diff
+        self.base_speed = {"reacher": 1.7, "shambler": 1.25, "hunched": 1.55, "lurcher": 2.5}.get(self.arch, 1.5)
+        self.base_dmg = {"reacher": 9, "shambler": 8, "hunched": 11, "lurcher": 13}.get(self.arch, 9)
+        self.home = (rig.location.copy(), rig.rotation_euler.z)
+        self.pos = rig.location.copy()
+        self.heading = rig.rotation_euler.z
+        self.seed = random.uniform(0, 6.28)
+        self.gait = random.uniform(0.85, 1.15)
+        self.limp_leg = random.choice(("L", "R"))
+        self.base_limp = (0.35 if self.arch == "hunched" else random.choice((0.0, 0.0, 0.2)))
+        self.die_style = 0
+        self.revive(1)
+
+    def revive(self, wave):
+        k = 1.0 + 0.25 * (wave - 1)
+        self.hp_max = 100.0 * self.diff * k
+        self.hp = self.hp_max
+        self.speed = self.base_speed * (1 + 0.07 * (wave - 1))
+        self.dmg = self.base_dmg * self.diff * (1 + 0.1 * (wave - 1))
+        self.pos, self.heading = self.home[0].copy(), self.home[1]
+        self.vel = Vector((0, 0, 0))
+        self.alive, self.state = True, "idle"
+        self.aggro = random.uniform(13, 22) + 2 * wave
+        self.atk_t, self.stagger, self.cool = None, 0.0, random.uniform(0.2, 1.0)
+        self.death_t, self.struck, self.phase = 0.0, False, random.uniform(0, 6)
+        self.last_pos, self.chk, self.side, self.side_t = self.pos.copy(), 0.0, 1, 0.0
+        self.roar_t, self.hit_t, self.hit_part, self.limp = 0.0, 0.0, "chest", self.base_limp
+        for p in self.pb.values():
+            p.rotation_euler, p.location = (0, 0, 0), (0, 0, 0)
+
+
+class Player:
+    def __init__(self, root, parts):
+        global BORE_YAW
+        self.root = root
+        self.pb = {b.name: b for b in root.pose.bones}
+        self.parts = {p.name: p for p in parts}
+        rifle = self.parts["Player_AssaultRifle"]
+        b = Vector((sin(BORE_YAW), -cos(BORE_YAW), 0))
+        vs = [v.co.copy() for v in rifle.data.vertices]
+        self.muzzle_rest = max(vs, key=lambda v: v.dot(b))        # bout du compensateur (pose de repos)
+        butt = min(vs, key=lambda v: v.dot(b))
+        d = self.muzzle_rest - butt                                # axe réel du canon mesuré sur le modèle
+        BORE_YAW = atan2(d.x, -d.y)
+
+class Game:
+    def __init__(self, root, parts, zombies, colliders, flames, lights, fx):
+        self.diff = {"EASY": 0.7, "NORMAL": 1.0, "HARD": 1.35}.get(CFG.get("DIFFICULTY", "NORMAL"), 1.0)
+        self.P = Player(root, parts)
+        self.zombies = [Zombie(o, self.diff) for o in zombies]
+        self.colliders, self.flames, self.lights = colliders, flames, lights
+        self.fx = fx
+        self.inp = Inputs()
+        self.rv3d = self.space = None
+        self.start_pos = Vector((0.8, 1.9, 0.0))
+        self.assign_spawns()
+        self.reset()
+
+    # ------------------------------------------------------------------ état
+    def assign_spawns(self):
+        """Replace la horde loin du joueur (gameplay) : zone nord de la rue, côté arche."""
+        rng, pts = random.Random(CFG["SEED"] + 99), []
+        for z in self.zombies:
+            for _ in range(500):
+                x, y = rng.uniform(-4.8, 4.8), -(14.0 + 32.0 * rng.random() ** 1.1)
+                if all((x - px) ** 2 + (y - py) ** 2 > 1.5 ** 2 for px, py in pts) and \
+                        all((x - c[0]) ** 2 + (y - c[1]) ** 2 > (c[2] + 0.7) ** 2 for c in self.colliders):
+                    break
+            pts.append((x, y))
+            z.home = (Vector((x, y, 0.0)), heading_to(self.start_pos.x - x, self.start_pos.y - y)
+                      + rng.uniform(-0.4, 0.4))
+
+    def reset(self, keep=False):
+        P = self.P
+        self.px, self.pv = self.start_pos.copy(), Vector((0, 0, 0))
+        self.pvz, self.pheading = 0.0, 0.0
+        self.on_ground, self.invuln, self.hurt_t = True, 0.0, 0.0
+        self.fire_cd, self.reload_t, self.melee_t, self.melee_cd, self.kick, self.recoil = 0.0, None, None, 0.0, 0.0, 0.0
+        self.heat, self.aiming, self.alive = 0.0, 0.0, True
+        self.bob, self.root_tilt, self.melee_hit = 0.0, 0.0, False
+        self.cam_pos_real = Vector((0.8, 6.0, 2.2))
+        self.phase, self.sprinting, self.moving_amt, self.dead_t = 0.0, False, 0.0, 0.0
+        if not keep:
+            self.hp, self.wave, self.score, self.kills = 100.0, 1, 0, 0
+            self.ammo, self.reserve = CFG["MAG_SIZE"], CFG["START_RESERVE"]
+        self.wave_kills = 0
+        for z in self.zombies:
+            z.revive(self.wave)
+        for p in self.fx["parts"]:
+            p["life"] = 0.0
+            p["obj"].location = (0, 0, -50)
+        for t in self.fx["tracers"]:
+            t["life"] = 0.0
+            t["obj"].location = (0, 0, -50)
+        for k in self.fx["pick"]:
+            k["active"] = False
+            k["obj"].location = (0, 0, -50)
+        self.fx["flash"].location = (0, 0, -50)
+        self.fx["flash_life"] = 0.0
+        self.cam_yaw, self.cam_pitch, self.cam_pos, self.cam_look = 0.0, 0.14, None, Vector((0, -1, 0))
+        self.state = "playing"
+        self.time, self.hitstop, self.shake, self.flash, self.hitmark, self.headshot_t = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        self.msg, self.msg_t = "VAGUE %d : éliminez les %d zombies !" % (self.wave, len(self.zombies)), 4.0
+        self.paused = False
+        self.lens = 34.0
+        for pbn in self.P.pb.values():
+            pbn.rotation_euler, pbn.location = (0, 0, 0), (0, 0, 0)
+
+    def next_wave(self):
+        self.wave += 1
+        self.hp = min(100.0, self.hp + 40.0)
+        self.reserve += 60
+        self.reset(keep=True)
+        self.msg, self.msg_t = "VAGUE %d : ils sont plus nombreux à vouloir vous dévorer !" % self.wave, 4.0
+
+    # ------------------------------------------------------------ utilitaires
+    def collide(self, pos, rad, z=None):
+        x, y = pos.x, pos.y
+        for cx, cy, r, top in self.colliders:
+            if z is not None and z > top - 0.15:            # on saute par-dessus
+                continue
+            dx, dy = x - cx, y - cy
+            d2, mr = dx * dx + dy * dy, r + rad
+            if 1e-8 < d2 < mr * mr:
+                d = sqrt(d2)
+                x, y = cx + dx / d * mr, cy + dy / d * mr
+        pos.x, pos.y = min(max(x, XMIN), XMAX), min(max(y, YMIN), YMAX)
+
+    def burst(self, pos, n, spark=False, power=3.0):
+        pool = [p for p in self.fx["parts"] if p["life"] <= 0 and p["spark"] == spark]
+        for p in pool[:n]:
+            p["life"] = random.uniform(0.3, 0.65)
+            p["obj"].location = pos
+            a, e = random.uniform(0, 6.28), random.uniform(0.2, 1.0)
+            p["v"] = Vector((cos(a) * power * 0.6, sin(a) * power * 0.6, power * e + 1.0))
+
+    def drop(self, pos):
+        r = random.random()
+        kind = "health" if r < 0.25 else "ammo" if r < 0.72 else None
+        if kind is None:
+            return
+        for k in self.fx["pick"]:
+            if not k["active"] and k["kind"] == kind:
+                k["active"], k["t"] = True, 0.0
+                k["obj"].location = (pos.x, pos.y, ground_z(pos.x, pos.y) + 0.4)
+                return
+
+    def muzzle_world(self):
+        """Position monde du bout du canon, suivie à travers la pose de l'os « chest »."""
+        rig = self.P.root
+        D = posed_matrix(rig, "chest") @ rig.data.bones["chest"].matrix_local.inverted()
+        M = Matrix.Translation(rig.location) @ rig.rotation_euler.to_matrix().to_4x4()
+        return M @ (D @ self.P.muzzle_rest)
+
+    def root_loc(self):
+        return Vector((self.px.x, self.px.y, self.px.z))
+
+    def raycast(self, o, d, maxd=70.0):
+        """Retourne (t, zombie|None, partie) du premier impact le long du rayon."""
+        best = (maxd, None, None)
+        for z in self.zombies:
+            if not z.alive:
+                continue
+            c = z.pos
+            if (Vector((c.x, c.y, o.z)) - o).dot(d) < -1.0 and (c - o).length > 3:
+                continue
+            for part, off, r in (("head", 1.62, 0.20), ("chest", 1.22, 0.34),
+                                 ("abdomen", 0.82, 0.34), ("legs", 0.40, 0.28)):
+                t = ray_sphere(o, d, Vector((c.x, c.y, c.z + off)), r)
+                if t is not None and t < best[0]:
+                    best = (t, z, part)
+        # couverture (voitures, barrières…) : le tir s'arrête
+        d2 = Vector((d.x, d.y, 0))
+        if d2.length > 1e-6:
+            dn = d2.normalized()
+            for cx, cy, r, top in self.colliders:
+                oc = Vector((o.x - cx, o.y - cy, 0))
+                b = oc.dot(dn)
+                disc = b * b - (oc.dot(oc) - r * r)
+                if disc >= 0:
+                    t2 = -b - sqrt(disc)
+                    if t2 > 0.2:
+                        t3 = t2 / d2.length
+                        zz = o.z + d.z * t3
+                        if 0.0 <= zz <= top and t3 < best[0]:
+                            best = (t3, None, "cover")
+        if d.z < -1e-4:                                   # sol
+            tg = (0.02 - o.z) / d.z
+            if 0.2 < tg < best[0]:
+                best = (tg, None, "ground")
+        return best
+
+    def start_reload(self):
+        if self.reload_t is None and self.ammo < CFG["MAG_SIZE"] and self.reserve > 0 and self.melee_t is None:
+            self.reload_t = 0.0
+            sfx("reload", 0.25)
+
+    def fire(self):
+        if self.fire_cd > 0 or self.reload_t is not None or self.melee_t is not None or not self.alive:
+            return
+        if self.ammo <= 0:
+            self.fire_cd = 0.25
+            if self.reserve > 0:
+                self.start_reload()
+            else:
+                sfx("empty", 0.2)
+                self.msg, self.msg_t = "PLUS DE MUNITIONS ! (F : coup de crosse)", 1.0
+            return
+        self.ammo -= 1
+        self.fire_cd = 0.095
+        spread = (0.004 + 0.010 * min(1.0, self.moving_amt) + 0.012 * self.heat) * (1.0 - 0.55 * self.aiming)
+        o, look = self.cam_pos_real, self.cam_look
+        rnd = Vector((random.uniform(-1, 1), random.uniform(-1, 1), random.uniform(-1, 1))) * spread
+        d = (look + rnd).normalized()
+        t, z, part = self.raycast(o, d)
+        end = o + d * t
+        self.heat = min(1.0, self.heat + 0.12)
+        self.kick = min(0.12, self.kick + 0.045)
+        self.recoil = 1.0
+        self.shake = max(self.shake, 0.05)
+        self.cam_pitch = max(-0.15, self.cam_pitch - 0.0035)
+        sfx("shot", 0.22)
+        mz = self.muzzle_world()
+        self.flash_at(mz)
+        self.tracer(mz, end)
+        if z is not None:
+            dmg = {"head": 55.0, "chest": 22.0, "abdomen": 20.0, "legs": 11.0}[part]
+            z.hp -= dmg
+            if z.state == "idle":
+                self.wake(z)
+            z.hit_t, z.hit_part = 0.5, part
+            if part == "legs":
+                z.limp = min(1.0, z.limp + 0.5)                  # jambe touchée : il boite
+            z.stagger = max(z.stagger, 0.12 if part != "head" else 0.25)
+            z.atk_t = None
+            z.vel = Vector((d.x, d.y, 0)).normalized() * 1.6
+            self.burst(end, 5, False, 3.0)
+            self.provoke(z.pos)
+            self.hitmark = 0.18
+            if part == "head":
+                self.headshot_t = 0.7
+                sfx("head", 0.3)
+            else:
+                sfx("hit", 0.25)
+            if z.hp <= 0:
+                self.kill(z, part == "head")
+        else:
+            self.burst(end, 3, True, 3.5)
+
+    def flash_at(self, pos):
+        f = self.fx["flash"]
+        f.location = pos
+        f.rotation_euler = (0, 0, self.pheading)                      # le long de la ligne de visée
+        f.scale = [random.uniform(0.8, 1.3)] * 3
+        self.fx["flash_life"] = 0.045
+        L = self.fx["light"]
+        L.location = pos + forward_vec(self.pheading) * 0.3
+        L.data.energy = 900.0
+
+    def tracer(self, a, b):
+        for t in self.fx["tracers"]:
+            if t["life"] <= 0:
+                d = b - a
+                L = d.length
+                if L < 0.5:
+                    return
+                t["life"] = 0.06
+                o = t["obj"]
+                o.location = (a + b) / 2
+                o.rotation_euler = d.normalized().to_track_quat("Y", "Z").to_euler()
+                o.scale = (1.0, L, 1.0)
+                return
+
+    def melee(self):
+        if self.melee_t is not None or self.melee_cd > 0 or self.reload_t is not None or not self.alive:
+            return
+        self.melee_t, self.melee_cd = 0.0, 0.7
+        self.melee_hit = False
+        self.pv += forward_vec(self.pheading) * 3.5
+        sfx("melee", 0.25)
+
+    def melee_strike(self):
+        fwd = forward_vec(self.pheading)
+        hit = False
+        for z in self.zombies:
+            if not z.alive:
+                continue
+            d = Vector((z.pos.x - self.px.x, z.pos.y - self.px.y, 0))
+            dist = d.length
+            if dist < 2.1 and (dist < 0.6 or fwd.dot(d.normalized()) > 0.4):
+                hit = True
+                z.hp -= 55
+                z.state, z.stagger, z.atk_t = "chase", 0.7, None
+                z.hit_t, z.hit_part = 0.5, "chest"
+                z.vel = d.normalized() * 8.0
+                self.burst(z.pos + Vector((0, 0, 1.2)), 6, False, 3.5)
+                self.provoke(z.pos)
+                if z.hp <= 0:
+                    self.kill(z, False)
+        if hit:
+            sfx("hit", 0.45)
+            self.hitstop, self.shake, self.hitmark = 0.07, 0.15, 0.2
+
+    def kill(self, z, head):
+        z.alive, z.death_t, z.atk_t = False, 0.0, None
+        z.die_style = 0 if (head or random.random() < 0.6) else 1
+        self.kills += 1
+        self.wave_kills += 1
+        self.score += 100 + (60 if head else 0) + (50 if z.arch == "lurcher" else 0)
+        sfx("die", 0.4)
+        self.drop(z.pos)
+        if self.wave_kills >= len(self.zombies):
+            self.state = "won"
+            self.msg, self.msg_t = "VAGUE %d TERMINÉE !   ENTRÉE : vague suivante" % self.wave, 1e9
+
+    def provoke(self, pos):
+        for z in self.zombies:
+            if z.alive and z.state == "idle" and (z.pos - pos).length < 11:
+                z.state, z.roar_t = "chase", random.uniform(0.5, 1.2)
+
+    def hurt(self, amount, src):
+        if not self.alive or self.invuln > 0:
+            return
+        sfx("hurt", 0.35)
+        self.flash, self.shake = 0.65, max(self.shake, 0.2)
+        self.hurt_t, self.invuln = 0.3, 0.5
+        d = Vector((src.x - self.px.x, src.y - self.px.y, 0))
+        if d.length > 1e-4:
+            self.pv -= d.normalized() * 4.0
+        self.hp -= amount
+        if self.hp <= 0:
+            self.hp, self.alive, self.state, self.dead_t = 0.0, False, "dead", 0.0
+            self.msg, self.msg_t = "VOUS ÊTES TOMBÉ…   ENTRÉE : rejouer", 1e9
+
+    # ---------------------------------------------------------------- joueur
+    def update_player(self, dt):
+        inp = self.inp
+        if not self.alive:
+            self.dead_t += dt
+            self.pv *= max(0.0, 1 - 8 * dt)
+            self.px += Vector((self.pv.x, self.pv.y, 0)) * dt
+            self.collide(self.px, 0.35)
+            return
+        self.invuln = max(0.0, self.invuln - dt)
+        self.hurt_t = max(0.0, self.hurt_t - dt)
+        self.fire_cd = max(0.0, self.fire_cd - dt)
+        self.melee_cd = max(0.0, self.melee_cd - dt)
+        self.heat = max(0.0, self.heat - dt * 0.9)
+        self.kick = max(0.0, self.kick - dt * 0.6)
+        self.recoil = max(0.0, self.recoil - dt * 9.0)
+        want_aim = 1.0 if "RIGHTMOUSE" in inp.down else 0.0
+        self.aiming += (want_aim - self.aiming) * min(1.0, dt * 10)
+        yaw = self.cam_yaw
+        fwd, right = Vector((sin(yaw), -cos(yaw), 0)), Vector((-cos(yaw), -sin(yaw), 0))
+        mv = right * inp.axis(("A", "Q", "LEFT_ARROW"), ("D", "RIGHT_ARROW")) + \
+            fwd * inp.axis(("S", "DOWN_ARROW"), ("W", "Z", "UP_ARROW"))
+        moving = mv.length > 1e-3
+        if moving:
+            mv.normalize()
+        self.sprinting = moving and ("LEFT_SHIFT" in inp.down or "RIGHT_SHIFT" in inp.down) \
+            and self.aiming < 0.3 and self.reload_t is None
+        speed = 6.4 if self.sprinting else 4.0
+        speed *= 1.0 - 0.45 * self.aiming
+        if self.reload_t is not None:
+            speed *= 0.8
+        tv = mv * speed
+        k = min(1.0, dt * (14 if self.on_ground else 4))
+        self.pv.x += (tv.x - self.pv.x) * k
+        self.pv.y += (tv.y - self.pv.y) * k
+        self.moving_amt = Vector((self.pv.x, self.pv.y, 0)).length / 4.0
+        # le personnage regarde toujours où l'on vise (tir stable)
+        self.pheading += wrap_pi(yaw - self.pheading) * min(1.0, dt * 16)
+        if "SPACE" in inp.pressed and self.on_ground:
+            self.pvz, self.on_ground = 6.6, False
+            sfx("jump", 0.2)
+        self.pvz -= 18.0 * dt
+        self.px.z += self.pvz * dt
+        gz = ground_z(self.px.x, self.px.y)
+        if self.px.z <= gz:
+            self.px.z, self.pvz, self.on_ground = gz, 0.0, True
+        # armes
+        if "R" in inp.pressed:
+            self.start_reload()
+        if "F" in inp.pressed:
+            self.melee()
+        if self.reload_t is not None:
+            self.reload_t += dt
+            if self.reload_t >= 1.7:
+                need = CFG["MAG_SIZE"] - self.ammo
+                take = min(need, self.reserve)
+                self.ammo, self.reserve, self.reload_t = self.ammo + take, self.reserve - take, None
+        if self.melee_t is not None:
+            self.melee_t += dt
+            if not self.melee_hit and self.melee_t >= 0.16:
+                self.melee_hit = True
+                self.melee_strike()
+            if self.melee_t >= 0.42:
+                self.melee_t = None
+        if "LEFTMOUSE" in inp.down and self.sprinting is False:
+            self.fire()
+        self.px += Vector((self.pv.x, self.pv.y, 0)) * dt
+        self.collide(self.px, 0.38, self.px.z)
+        # objets à ramasser
+        for k in self.fx["pick"]:
+            if k["active"]:
+                k["t"] += dt
+                loc = k["obj"].location
+                k["obj"].location = (loc.x, loc.y, ground_z(loc.x, loc.y) + 0.45 + 0.08 * sin(k["t"] * 4))
+                k["obj"].rotation_euler.z += dt * 2.2
+                if (Vector((loc.x, loc.y, 0)) - Vector((self.px.x, self.px.y, 0))).length < 1.1:
+                    k["active"] = False
+                    k["obj"].location = (0, 0, -50)
+                    sfx("pick", 0.3)
+                    if k["kind"] == "health":
+                        self.hp = min(100.0, self.hp + 30.0)
+                        self.msg, self.msg_t = "+30 PV", 1.2
+                    else:
+                        self.reserve += 45
+                        self.msg, self.msg_t = "+45 munitions", 1.2
+
+    # --------------------------------------------------------------- zombies
+    def wake(self, Z):
+        Z.state, Z.roar_t = "chase", random.uniform(0.7, 1.0)
+        self.provoke(Z.pos)
+
+    def update_zombie(self, Z, dt):
+        if not Z.alive:
+            Z.death_t += dt
+            Z.vel *= max(0.0, 1 - 8 * dt)
+            Z.pos += Z.vel * dt
+            self.collide(Z.pos, 0.3)
+            return
+        d = Vector((self.px.x - Z.pos.x, self.px.y - Z.pos.y, 0))
+        dist = d.length
+        Z.cool -= dt
+        Z.hit_t = max(0.0, Z.hit_t - dt)
+        Z.limp = max(Z.base_limp, Z.limp - dt * 0.02)
+        if Z.state == "idle":
+            Z.aggro += dt * 0.7                              # la horde finit par vous sentir
+            if self.alive and dist < Z.aggro:
+                self.wake(Z)
+        if Z.roar_t > 0:                                     # rugissement : il ne bouge pas
+            Z.roar_t -= dt
+            Z.vel *= max(0.0, 1 - 10 * dt)
+            Z.heading += wrap_pi(heading_to(d.x, d.y) - Z.heading) * min(1.0, dt * 5)
+        elif Z.stagger > 0:
+            Z.stagger -= dt
+            Z.vel *= max(0.0, 1 - 6 * dt)
+            Z.pos += Z.vel * dt
+        elif Z.state == "chase" and self.alive:
+            if Z.atk_t is None:
+                if dist < 1.45 and Z.cool <= 0 and abs(self.px.z - Z.pos.z) < 1.2:
+                    Z.atk_t, Z.struck = 0.0, False
+                else:
+                    dirv = d.normalized() if dist > 1e-4 else Vector((0, 1, 0))
+                    if Z.side_t > 0:                          # contournement d'obstacle
+                        Z.side_t -= dt
+                        dirv = Matrix.Rotation(Z.side * 1.0, 3, "Z") @ dirv
+                    Z.chk += dt
+                    if Z.chk >= 0.6:
+                        moved = (Z.pos - Z.last_pos).length
+                        Z.last_pos, Z.chk = Z.pos.copy(), 0.0
+                        if moved < Z.speed * 0.15 and dist > 2.0:
+                            Z.side, Z.side_t = random.choice((-1, 1)), 1.4
+                    sp = Z.speed * (1.0 - 0.35 * Z.limp) * (0.0 if dist < 1.1 else 1.0)
+                    Z.vel = dirv * sp
+                    Z.pos += Z.vel * dt
+            else:
+                Z.atk_t += dt
+                if not Z.struck and Z.atk_t >= 0.62:
+                    Z.struck = True
+                    if dist < 1.85:
+                        self.hurt(Z.dmg, Z.pos)
+                if Z.atk_t >= 1.0:
+                    Z.atk_t, Z.cool = None, 1.1 + random.uniform(0, 0.6)
+        for o in self.zombies:                                # séparation
+            if o is not Z and o.alive:
+                dd = Vector((Z.pos.x - o.pos.x, Z.pos.y - o.pos.y, 0))
+                if 1e-4 < dd.length < 0.8:
+                    Z.pos += dd.normalized() * (0.8 - dd.length) * 0.5
+        self.collide(Z.pos, 0.35, 0.0)
+        Z.pos.z = ground_z(Z.pos.x, Z.pos.y)
+        if Z.state == "chase" and self.alive and Z.stagger <= 0 and Z.roar_t <= 0:
+            Z.heading += wrap_pi(heading_to(d.x, d.y) - Z.heading) * min(1.0, dt * 6)
+
+    # ------------------------------------------------- animation (squelette)
+    def animate(self, dt):
+        self.animate_player(dt)
+        for Z in self.zombies:
+            self.animate_zombie(Z, dt)
+
+    def animate_player(self, dt):
+        P, pb, t = self.P, self.P.pb, self.time
+        sp = Vector((self.pv.x, self.pv.y, 0)).length
+        w = min(1.0, sp / 1.4)
+        A = min(0.85, 0.30 + 0.07 * sp)                       # amplitude liée à la vitesse
+        if sp > 0.15:                                         # foulée synchronisée : pas de glissement
+            self.phase += pi * sp / (2 * 0.88 * sin(A)) * dt
+        ph = self.phase
+        run = 1.0 if self.sprinting else 0.0
+        kneeK = 0.35 + 0.5 * run
+        th, kn, ft = {}, {}, {}
+        for s_, off in (("L", 0.0), ("R", pi)):
+            p = ph + off
+            th[s_] = -A * sin(p) * w
+            kn[s_] = (kneeK * max(0.0, cos(p)) + 0.06) * w
+            ft[s_] = -(th[s_] + kn[s_]) * 0.85 + 0.40 * w * max(0.0, -sin(p + 0.5))
+        bob = 0.025 * w * cos(2 * ph) - 0.012 * w
+        sway = 0.018 * w * sin(ph)
+        twist = 0.10 * w * sin(ph)
+        if not self.on_ground:
+            th["L"], kn["L"], ft["L"] = -0.75, 1.0, 0.30
+            th["R"], kn["R"], ft["R"] = -0.15, 0.55, 0.20
+            bob = 0.0
+        br = sin(t * 1.8)
+        aimx = max(-0.3, min(0.9, self.cam_pitch))
+        hurt = self.hurt_t / 0.3
+        lean = 0.04 * w + 0.14 * run
+        chest = [0.30 * aimx + 0.7 * lean + 0.012 * br - 1.2 * self.kick - 0.35 * hurt, -0.5 * twist, 0.0]
+        spine = [0.12 * aimx + 0.3 * lean, -0.4 * twist, 0.0]
+        head = [0.25 * aimx - 0.5 * lean - 0.5 * self.kick - 0.4 * hurt - 0.006 * br, 0.0, 0.0]
+        uaL, faL, uaR, faR = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+        if self.reload_t is not None:                         # la main gauche va chercher le chargeur
+            k = sin(pi * min(1.0, self.reload_t / 1.7))
+            uaL, faL = [0.55 * k, 0.0, 0.10 * k], [0.35 * k, 0.0, 0.0]
+            chest[0] += 0.10 * k
+            chest[1] += 0.20 * k
+        if self.melee_t is not None:                          # coup de crosse : torsion du buste
+            u = min(1.0, self.melee_t / 0.42)
+            sw = (-1.0 if u < 0.4 else 1.0) * sin(pi * u)
+            chest[1] += 0.9 * sw
+            chest[0] += 0.30 * sin(pi * u)
+            spine[1] += 0.4 * sw
+        tilt, z_extra = 0.0, 0.0
+        if not self.alive:                                    # chute : genoux qui lâchent
+            k = min(1.0, self.dead_t / 0.8)
+            tilt, z_extra = -1.5 * k ** 0.7, 0.12 * k ** 0.7
+            th, kn, ft = {"L": -0.5 * k, "R": -0.3 * k}, {"L": 1.1 * k, "R": 0.9 * k}, {"L": 0.2 * k, "R": 0.2 * k}
+            chest[0] -= 0.3 * k
+            head[0] -= 0.4 * k
+            uaL, uaR = [-0.9 * k, 0.0, 0.4 * k], [-0.9 * k, 0.0, -0.4 * k]
+            bob = sway = twist = 0.0
+        setp(pb["hips"], 0.0, twist, 0.0, (sway, bob, 0.0))
+        setp(pb["spine"], *spine)
+        setp(pb["chest"], *chest)
+        setp(pb["head"], *head)
+        for s_ in "LR":
+            setp(pb["thigh." + s_], th[s_])
+            setp(pb["shin." + s_], kn[s_])
+            setp(pb["foot." + s_], ft[s_])
+        setp(pb["upper_arm.L"], *uaL)
+        setp(pb["forearm.L"], *faL)
+        setp(pb["upper_arm.R"], *uaR)
+        setp(pb["forearm.R"], *faR)
+        P.root.location = (self.px.x, self.px.y, self.px.z + z_extra)
+        P.root.rotation_euler = (tilt, 0.0, self.pheading - BORE_YAW)
+
+    def animate_zombie(self, Z, dt):
+        pb, o = Z.pb, Z.obj
+        t = self.time + Z.seed
+        if not Z.alive:                                       # mort : deux styles de chute
+            k = min(1.0, Z.death_t / 0.9)
+            e = k ** 0.7
+            back = Z.die_style == 0
+            for s_, sg in (("L", 1), ("R", -1)):
+                setp(pb["thigh." + s_], (-0.6 if back else 0.25) * k)
+                setp(pb["shin." + s_], (1.1 if back else 0.5) * k)
+                setp(pb["foot." + s_], 0.2 * k)
+                setp(pb["upper_arm." + s_], (-1.0 if back else -1.6) * k, 0.0, sg * 0.5 * k)
+                setp(pb["forearm." + s_], -0.3 * k)
+            setp(pb["hips"])
+            setp(pb["spine"])
+            setp(pb["chest"], (-0.35 if back else 0.45) * k)
+            setp(pb["head"], (-0.5 if back else 0.3) * k)
+            o.location = (Z.pos.x, Z.pos.y, Z.pos.z + 0.12 * e)
+            o.rotation_euler = ((-1.5 if back else 1.45) * e, 0.0, Z.heading)
+            return
+        busy = Z.stagger > 0 or Z.roar_t > 0 or Z.atk_t is not None
+        mv = 0.0 if busy else Vector((Z.vel.x, Z.vel.y, 0)).length
+        w = min(1.0, mv / 0.9)
+        A = 0.30 + 0.10 * min(1.0, mv / 1.6)
+        if mv > 0.1:
+            Z.phase += pi * mv / (2 * 0.88 * sin(A)) * dt
+        ph, limp = Z.phase, Z.limp
+        th, kn, ft = {}, {}, {}
+        for s_, off in (("L", 0.0), ("R", pi)):
+            p = ph + off
+            lame = s_ == Z.limp_leg
+            sc = (1.0 - 0.5 * limp) if lame else 1.0
+            th[s_] = -A * sin(p) * w * sc * Z.gait
+            kn[s_] = (0.33 * max(0.0, cos(p)) + 0.05) * w * sc + (0.18 * limp * w if lame else 0.0)
+            ft[s_] = -(th[s_] + kn[s_]) * 0.7 + 0.35 * w * max(0.0, -sin(p + 0.5))
+        bob = 0.03 * w * cos(2 * ph) - 0.012 * w
+        sway = 0.025 * w * sin(ph)
+        hips_twist = 0.14 * w * sin(ph)
+        chest = [0.04 * sin(t * 1.3), -0.18 * w * sin(ph) + 0.05 * sin(t * 0.7), 0.07 * w * sin(ph)]
+        spine = [0.0, -0.08 * w * sin(ph), 0.0]
+        head = [0.05 * w * sin(2 * ph) + 0.04 * sin(t * 1.1), 0.22 * sin(t * 0.6), 0.10 * w * sin(ph - 0.8)]
+        armL = [0.14 * w * sin(ph + pi / 2) + 0.08 * sin(t * 1.4), 0.0, 0.0]
+        armR = [0.14 * w * sin(ph - pi / 2) + 0.08 * sin(t * 1.4 + 1.2), 0.0, 0.0]
+        foreL, foreR = [0.10 * w * sin(ph + 0.9), 0.0, 0.0], [0.10 * w * sin(ph - 0.9), 0.0, 0.0]
+        off = Vector((0, 0, 0))
+        if Z.hit_t > 0:                                       # réaction au tir
+            k = Z.hit_t / 0.5
+            if Z.hit_part == "head":
+                head[0] -= 0.9 * k
+                chest[0] -= 0.25 * k
+            else:
+                chest[0] -= 0.45 * k
+                head[0] -= 0.3 * k
+                armL[0] -= 0.4 * k
+                armR[0] -= 0.4 * k
+        if Z.roar_t > 0:                                      # rugissement à la détection
+            k = sin(pi * min(1.0, max(0.0, 1.0 - Z.roar_t / 0.9)))
+            head[0] -= 0.75 * k
+            chest[0] -= 0.40 * k
+            spine[0] -= 0.15 * k
+            armL[0] -= 1.0 * k
+            armR[0] -= 1.0 * k
+        elif Z.stagger > 0:
+            chest[0] -= 0.45
+            head[0] -= 0.35
+            armL[0] -= 0.6
+            armR[0] -= 0.6
+        elif Z.atk_t is not None:
+            u = Z.atk_t
+            if u < 0.62:
+                k = (u / 0.62) ** 0.8
+                armL[0] -= 1.1 * k
+                armR[0] -= 1.1 * k
+                foreL[0] -= 0.3 * k
+                foreR[0] -= 0.3 * k
+                chest[0] -= 0.20 * k
+                head[0] -= 0.30 * k
+            else:
+                k = min(1.0, (u - 0.62) / 0.2)
+                armL[0] += -1.1 + 1.7 * k
+                armR[0] += -1.1 + 1.7 * k
+                chest[0] += -0.20 + 0.75 * k
+                head[0] += -0.30 + 0.60 * k
+                spine[0] += 0.30 * k
+                off = forward_vec(Z.heading) * 0.18 * k
+        setp(pb["hips"], 0.0, hips_twist, 0.0, (sway, bob, 0.0))
+        setp(pb["spine"], *spine)
+        setp(pb["chest"], *chest)
+        setp(pb["head"], *head)
+        for s_ in "LR":
+            setp(pb["thigh." + s_], th[s_])
+            setp(pb["shin." + s_], kn[s_])
+            setp(pb["foot." + s_], ft[s_])
+        setp(pb["upper_arm.L"], *armL)
+        setp(pb["upper_arm.R"], *armR)
+        setp(pb["forearm.L"], *foreL)
+        setp(pb["forearm.R"], *foreR)
+        o.location = (Z.pos.x + off.x, Z.pos.y + off.y, Z.pos.z)
+        o.rotation_euler = (0.0, 0.0, Z.heading)
+
+    def update_camera(self, dt):
+        yaw, pitch = self.cam_yaw, self.cam_pitch
+        look = Vector((sin(yaw) * cos(pitch), -cos(yaw) * cos(pitch), -sin(pitch)))
+        right = Vector((-cos(yaw), -sin(yaw), 0))
+        dist = 3.8 - 1.5 * self.aiming
+        shoulder = 0.75 - 0.15 * self.aiming
+        tgt = self.px + Vector((0, 0, 1.55)) + right * shoulder
+        pos = tgt - look * dist
+        pos.x, pos.y = min(max(pos.x, XMIN + 0.2), XMAX - 0.2), min(max(pos.y, YMIN + 0.3), YMAX + 2)
+        pos.z = max(pos.z, 0.45)
+        self.cam_pos = pos if self.cam_pos is None else self.cam_pos.lerp(pos, min(1.0, dt * 18))
+        cp = self.cam_pos.copy()
+        if self.shake > 0:
+            cp += Vector((random.uniform(-1, 1), random.uniform(-1, 1), random.uniform(-1, 1))) * self.shake * 0.2
+        far = tgt + look * 40.0
+        look2 = (far - cp).normalized()
+        self.cam_pos_real, self.cam_look = cp, look2
+        quat = look2.to_track_quat("-Z", "Y")
+        cam = GAME.get("cam")
+        if cam is not None:
+            cam.location, cam.rotation_euler = cp, quat.to_euler()
+        if self.rv3d is not None:
+            self.rv3d.view_perspective = "PERSP"
+            self.rv3d.view_distance = dist
+            self.rv3d.view_location = cp + look2 * dist
+            self.rv3d.view_rotation = quat
+            if self.space is not None:
+                self.lens += ((34.0 + 22.0 * self.aiming) - self.lens) * min(1.0, dt * 10)
+                self.space.lens = self.lens
+
+    # ----------------------------------------------------------- boucle jeu
+    def update(self, dt):
+        dt = min(dt, 0.05)
+        if self.paused:
+            return
+        if "RET" in self.inp.pressed:
+            if self.state == "won":
+                self.next_wave()
+            elif self.state == "dead":
+                self.reset()
+        if self.hitstop > 0:
+            self.hitstop -= dt
+            dt *= 0.1
+        self.time += dt
+        self.shake = max(0.0, self.shake - dt * 1.4)
+        self.flash = max(0.0, self.flash - dt * 1.6)
+        self.hitmark = max(0.0, self.hitmark - dt)
+        self.headshot_t = max(0.0, self.headshot_t - dt)
+        self.msg_t -= dt
+        self.update_player(dt)
+        for Z in self.zombies:
+            self.update_zombie(Z, dt)
+        self.animate(dt)
+        # effets
+        for p in self.fx["parts"]:
+            if p["life"] > 0:
+                p["life"] -= dt
+                p["v"].z -= 12.0 * dt
+                p["obj"].location = p["obj"].location + p["v"] * dt
+                if p["life"] <= 0 or p["obj"].location.z < 0.02:
+                    p["life"] = 0.0
+                    p["obj"].location = (0, 0, -50)
+        for t in self.fx["tracers"]:
+            if t["life"] > 0:
+                t["life"] -= dt
+                if t["life"] <= 0:
+                    t["obj"].location = (0, 0, -50)
+        if self.fx["flash_life"] > 0:
+            self.fx["flash_life"] -= dt
+            if self.fx["flash_life"] <= 0:
+                self.fx["flash"].location = (0, 0, -50)
+                self.fx["light"].data.energy = 0.0
+        for i, f in enumerate(self.flames):
+            f.scale = (1 + 0.12 * sin(self.time * 11 + i), 1 + 0.12 * sin(self.time * 9 + i * 2),
+                       1 + 0.25 * sin(self.time * 13 + i * 3))
+        for i, (l, base) in enumerate(self.lights):
+            l.data.energy = base * (1.0 + 0.10 * sin(self.time * 12 + i * 2) * sin(self.time * 5 + i))
+        self.update_camera(dt)
+        self.inp.pressed.clear()
+
+    def status(self):
+        alive = sum(1 for z in self.zombies if z.alive)
+        return "PV %d | Munitions %d/%d | Zombies %d/%d | Vague %d | Score %d" % (
+            self.hp, self.ammo, self.reserve, alive, len(self.zombies), self.wave, self.score)
+
+
+# =============================================================================
+#  HUD
+# =============================================================================
+def _rect(x, y, w, h, color):
+    sh = gpu.shader.from_builtin("UNIFORM_COLOR")
+    batch = batch_for_shader(sh, "TRI_FAN", {"pos": [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]})
+    sh.uniform_float("color", color)
+    batch.draw(sh)
+
+
+def _text(x, y, s, size=18, color=(1, 1, 1, 1), center=False):
+    blf.size(0, size)
+    if center:
+        x -= blf.dimensions(0, s)[0] / 2
+    blf.position(0, x, y, 0)
+    blf.color(0, *color)
+    blf.draw(0, s)
+
+
+def draw_hud(g):
+    if not HAS_GPU:
+        return
+    try:
+        region = bpy.context.region
+        if region is None:
+            return
+        W, H = region.width, region.height
+        gpu.state.blend_set("ALPHA")
+        if g.flash > 0:                                            # vignette de dégâts
+            a = min(0.55, g.flash)
+            _rect(0, 0, W, 60, (0.7, 0, 0, a)); _rect(0, H - 60, W, 60, (0.7, 0, 0, a))
+            _rect(0, 0, 60, H, (0.7, 0, 0, a)); _rect(W - 60, 0, 60, H, (0.7, 0, 0, a))
+        # santé
+        bx, by, bw, bh = 40, 40, 340, 24
+        _rect(bx - 4, by - 4, bw + 8, bh + 8, (0, 0, 0, 0.65))
+        frac = max(0.0, g.hp / 100.0)
+        _rect(bx, by, bw * frac, bh, (0.85, 0.12, 0.10, 1) if frac > 0.3 else (1.0, 0.45, 0.05, 1))
+        _rect(bx, by + bh * 0.5, bw * frac, bh * 0.5, (1, 1, 1, 0.10))
+        _text(bx, by + bh + 10, "SANTÉ  %d" % g.hp, 15, (1, 0.85, 0.6, 1))
+        # munitions
+        mag = "RECHARGEMENT…" if g.reload_t is not None else "%d" % g.ammo
+        _text(W - 250, 70, mag, 46, (1, 0.9, 0.5, 1) if g.ammo > 5 else (1, 0.3, 0.2, 1))
+        _text(W - 120, 76, "/ %d" % g.reserve, 24, (0.9, 0.9, 0.9, 1))
+        # infos
+        alive = sum(1 for z in g.zombies if z.alive)
+        _text(W / 2, H - 50, "ZOMBIES  %d / %d" % (alive, len(g.zombies)), 26, (1, 0.9, 0.7, 1), True)
+        _text(W / 2, H - 78, "Vague %d    Score %d" % (g.wave, g.score), 16, (0.9, 0.9, 0.9, 1), True)
+        _text(40, H - 50, "THE LAST SURVIVOR", 22, (1, 0.7, 0.3, 1))
+        help_ = ["ZQSD/WASD  Bouger     SOURIS  Viser", "CLIC GAUCHE  Tirer     CLIC DROIT  Viser (zoom)",
+                 "R  Recharger     F  Coup de crosse", "ESPACE  Sauter     MAJ  Courir",
+                 "P Pause · ENTRÉE Suite · ÉCHAP Quitter"]
+        for i, line in enumerate(help_):
+            _text(W - 360, 120 + (len(help_) - 1 - i) * 20, line, 13, (1, 1, 1, 0.72))
+        # viseur dynamique
+        cx, cy = W / 2, H / 2
+        gap = 6 + 26 * (0.004 + 0.010 * min(1.0, g.moving_amt) + 0.012 * g.heat) * (1 - 0.5 * g.aiming) * 40
+        col = (1, 0.25, 0.2, 1) if g.hitmark > 0 else (1, 1, 1, 0.85)
+        for dx, dy, w, h in ((gap, 0, 12, 2), (-gap - 12, 0, 12, 2), (0, gap, 2, 12), (0, -gap - 12, 2, 12)):
+            _rect(cx + dx - (0 if w > 2 else 1), cy + dy - (1 if w > 2 else 0), w, h, col)
+        _rect(cx - 1, cy - 1, 2, 2, col)
+        if g.headshot_t > 0:
+            _text(cx, cy + 70, "TIR À LA TÊTE !", 24, (1, 0.8, 0.2, min(1.0, g.headshot_t * 2)), True)
+        if g.msg_t > 0:
+            big = g.state in ("dead", "won")
+            if big:
+                _rect(0, H / 2 - 70, W, 130, (0, 0, 0, 0.55))
+            _text(W / 2, H / 2 + (10 if big else -170), g.msg, 34 if big else 22,
+                  (1, 0.85, 0.5, 1) if g.state != "dead" else (1, 0.35, 0.3, 1), True)
+        if g.paused:
+            _rect(0, 0, W, H, (0, 0, 0, 0.5))
+            _text(W / 2, H / 2, "PAUSE  —  P pour reprendre", 32, (1, 1, 1, 1), True)
+        gpu.state.blend_set("NONE")
+    except Exception as e:
+        if not GAME.get("hud_err"):
+            GAME["hud_err"] = True
+            print("[HUD] erreur d'affichage (le jeu continue) :", e)
+
+
+# =============================================================================
+#  OPÉRATEUR MODAL (boucle de jeu)
+# =============================================================================
+class TLS_OT_play(bpy.types.Operator):
+    bl_idname = "tls.play"
+    bl_label = "The Last Survivor : Jouer"
+    bl_description = "Lance le jeu (ÉCHAP pour quitter)"
+
+    def invoke(self, context, event):
+        g = GAME.get("game")
+        if g is None:
+            self.report({"ERROR"}, "Générez d'abord la scène (exécutez le script).")
+            return {"CANCELLED"}
+        area = context.area
+        if area is None or area.type != "VIEW_3D":
+            self.report({"ERROR"}, "Lancez depuis une vue 3D.")
+            return {"CANCELLED"}
+        self.g, self.area, self.win = g, area, context.window
+        self.region = next((r for r in area.regions if r.type == "WINDOW"), context.region)
+        self.space = area.spaces.active
+        self.rv3d = self.space.region_3d
+        sp = self.space
+        self.saved = dict(shading=sp.shading.type, overlays=sp.overlay.show_overlays,
+                          gizmo=sp.show_gizmo, lens=sp.lens, persp=self.rv3d.view_perspective,
+                          loc=self.rv3d.view_location.copy(), rot=self.rv3d.view_rotation.copy(),
+                          dist=self.rv3d.view_distance, clip=sp.clip_end)
+        try:
+            sp.shading.type = CFG.get("VIEWPORT", "MATERIAL")
+            if sp.shading.type == "MATERIAL":
+                sp.shading.use_scene_lights = True
+                sp.shading.use_scene_world = True
+            elif sp.shading.type == "SOLID":
+                sp.shading.color_type = "MATERIAL"
+            sp.overlay.show_overlays = False
+            sp.show_gizmo = False
+            sp.lens, sp.clip_end = 34.0, 600.0
+        except Exception:
+            pass
+        g.rv3d, g.space = self.rv3d, sp
+        g.reset()
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(1.0 / 60.0, window=context.window)
+        wm.modal_handler_add(self)
+        self._hud = None
+        if HAS_GPU:
+            self._hud = bpy.types.SpaceView3D.draw_handler_add(draw_hud, (g,), "WINDOW", "POST_PIXEL")
+        self.t_last = time.perf_counter()
+        self.center = (self.region.x + self.region.width // 2, self.region.y + self.region.height // 2)
+        try:
+            context.window.cursor_modal_set("NONE")
+            context.window.cursor_warp(*self.center)
+        except Exception:
+            pass
+        self.last_xy = self.center
+        return {"RUNNING_MODAL"}
+
+    def finish(self, context):
+        wm = context.window_manager
+        try:
+            wm.event_timer_remove(self._timer)
+            if self._hud is not None:
+                bpy.types.SpaceView3D.draw_handler_remove(self._hud, "WINDOW")
+        except Exception:
+            pass
+        try:
+            context.window.cursor_modal_restore()
+            context.workspace.status_text_set(None)
+            sp, s = self.space, self.saved
+            sp.shading.type, sp.overlay.show_overlays, sp.show_gizmo = s["shading"], s["overlays"], s["gizmo"]
+            sp.lens, sp.clip_end = s["lens"], s["clip"]
+            self.rv3d.view_perspective = s["persp"]
+            self.rv3d.view_location, self.rv3d.view_rotation, self.rv3d.view_distance = s["loc"], s["rot"], s["dist"]
+        except Exception:
+            pass
+        self.g.rv3d = self.g.space = None
+        if GAME.get("maximized"):
+            try:
+                with context.temp_override(window=self.win, area=self.area, region=self.region):
+                    bpy.ops.screen.back_to_previous()
+            except Exception:
+                pass
+        try:
+            self.area.tag_redraw()
+        except Exception:
+            pass
+
+    def cancel(self, context):
+        self.finish(context)
+
+    def modal(self, context, event):
+        g, inp = self.g, self.g.inp
+        et = event.type
+        if et == "ESC" and event.value == "PRESS":
+            self.finish(context)
+            return {"FINISHED"}
+        if et == "TIMER":
+            now = time.perf_counter()
+            dt, self.t_last = now - self.t_last, now
+            try:
+                g.update(dt)
+            except Exception:
+                if not GAME.get("upd_err"):
+                    GAME["upd_err"] = True
+                    import traceback
+                    traceback.print_exc()
+            try:
+                context.workspace.status_text_set(g.status() + "   |   ÉCHAP : quitter")
+            except Exception:
+                pass
+            self.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if et == "MOUSEMOVE":
+            if not g.paused:
+                x, y = event.mouse_x, event.mouse_y
+                dx, dy = x - self.last_xy[0], y - self.last_xy[1]
+                sens = 0.0040 * (1.0 - 0.45 * g.aiming)
+                g.cam_yaw -= dx * sens
+                g.cam_pitch = min(max(g.cam_pitch - dy * sens * 0.85, -0.25), 1.15)
+                try:
+                    context.window.cursor_warp(*self.center)
+                    self.last_xy = self.center
+                except Exception:
+                    self.last_xy = (x, y)
+            return {"RUNNING_MODAL"}
+        if et in ("WINDOW_DEACTIVATE", "NONE", "TIMER_REPORT"):
+            return {"PASS_THROUGH"}
+        if event.value in ("PRESS", "RELEASE"):
+            if event.value == "PRESS" and et == "P":
+                g.paused = not g.paused
+                self.last_xy = self.center
+            else:
+                inp.key(et, event.value)
+        return {"RUNNING_MODAL"}
+
+
+def register_game():
+    try:
+        bpy.utils.unregister_class(bpy.types.TLS_OT_play)
+    except Exception:
+        pass
+    bpy.utils.register_class(TLS_OT_play)
+
+
+def find_view3d():
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if region:
+                    return win, area, region
+    return None
+
+
+def launch_game():
+    found = find_view3d()
+    if not found:
+        print("[JEU] Aucune vue 3D trouvée : ouvrez une vue 3D puis tapez  bpy.ops.tls.play('INVOKE_DEFAULT')")
+        return False
+    win, area, region = found
+    if CFG.get("FULLSCREEN", True):
+        try:
+            with bpy.context.temp_override(window=win, area=area, region=region):
+                bpy.ops.screen.screen_full_area(use_hide_panels=True)
+            found = find_view3d() or found
+            win, area, region = found
+            GAME["maximized"] = True
+        except Exception as e:
+            print("[JEU] plein écran ignoré :", e)
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.tls.play("INVOKE_DEFAULT")
+    return True
+
+
+# =============================================================================
+#  ASSEMBLAGE : génération (inchangée) + effets de jeu + lancement
+# =============================================================================
+def build_fx():
+    """Crée (une fois) les objets d'effets : flash, traçantes, particules, ramassables."""
+    rng = random.Random(7)
+    col = make_collection("Game_FX")
+    Sh("M_MuzzleFlash", Base_Color="#000000", Emission_Color=srgb("#ffd060"), Emission_Strength=25.0)
+    Sh("M_Tracer", Base_Color="#000000", Emission_Color=srgb("#ffe9a0"), Emission_Strength=18.0)
+    Sh("M_Orb", Base_Color="#000000", Emission_Color=srgb("#ff2a3a"), Emission_Strength=7.0)
+    Sh("M_AmmoBox", Base_Color="#3a2a08", Emission_Color=srgb("#ffc23a"), Emission_Strength=2.5,
+       Roughness=0.5)
+
+    m = MeshBuilder(rng)
+    for k in range(4):                                         # flash : étoile de cônes vers -Y
+        a = k * pi / 4
+        m.cone((0, 0, 0), (0.0, -0.45, 0.0), 0.07, "M_MuzzleFlash", sides=6)
+    m.blob((0, -0.05, 0), (0.09, 0.09, 0.09), "M_MuzzleFlash", sub=1)
+    m.cone((0, 0, 0), (0.0, -0.30, 0.16), 0.04, "M_MuzzleFlash", sides=4)
+    m.cone((0, 0, 0), (0.0, -0.30, -0.16), 0.04, "M_MuzzleFlash", sides=4)
+    flash = m.to_object("FX_MuzzleFlash", col, origin="zero", smooth=80)
+    flash.location = (0, 0, -50)
+    ld = bpy.data.lights.new("Muzzle_Light", "POINT")
+    ld.energy, ld.color, ld.shadow_soft_size = 0.0, srgb("#ffb050")[:3], 0.15
+    try:
+        ld.use_shadow = False
+    except Exception:
+        pass
+    light = bpy.data.objects.new("Muzzle_Light", ld)
+    col.objects.link(light)
+
+    tracers = []
+    for i in range(8):                                         # un mesh par traçante (échelle propre)
+        tmb = MeshBuilder(rng)
+        tmb.box((0, 0, 0), (0.014, 1.0, 0.014), "M_Tracer")
+        ob = tmb.to_object("FX_Tracer_%02d" % i, col, origin="zero", smooth=80)
+        ob.location = (0, 0, -50)
+        tracers.append(dict(obj=ob, life=0.0))
+
+    b1, b2 = MeshBuilder(rng), MeshBuilder(rng)
+    b1.box((0, 0, 0), (0.07, 0.07, 0.07), "M_Blood", rot=(0.4, 0.3, 0.2))
+    b2.box((0, 0, 0), (0.05, 0.05, 0.05), "M_FlameCore", rot=(0.4, 0.3, 0.2))
+    t1 = b1.to_object("FX_BloodTemplate", col, origin="zero", smooth=80)
+    t2 = b2.to_object("FX_SparkTemplate", col, origin="zero", smooth=80)
+    parts = []
+    for i in range(48):
+        spark = i >= 28
+        o = bpy.data.objects.new("FX_%s_%02d" % ("Spark" if spark else "Blood", i), (t2 if spark else t1).data)
+        col.objects.link(o)
+        o.location = (0, 0, -50)
+        parts.append(dict(obj=o, v=Vector((0, 0, 0)), life=0.0, spark=spark))
+    for t in (t1, t2):
+        bpy.data.objects.remove(t, do_unlink=True)
+
+    pick = []
+    for i in range(10):
+        kind = "health" if i < 5 else "ammo"
+        pm = MeshBuilder(rng)
+        if kind == "health":
+            pm.blob((0, 0, 0), (0.17, 0.17, 0.17), "M_Orb", sub=2)
+        else:
+            pm.box((0, 0, 0), (0.30, 0.20, 0.16), "M_AmmoBox", jitter=0.004)
+            pm.box((0, 0, 0.10), (0.26, 0.02, 0.02), "M_Tracer")
+        o = pm.to_object("Pickup_%s_%02d" % (kind.capitalize(), i + 1), col, origin="zero", smooth=60)
+        o.location = (0, 0, -50)
+        pick.append(dict(obj=o, active=False, t=0.0, kind=kind))
+    return dict(flash=flash, flash_life=0.0, light=light, tracers=tracers, parts=parts, pick=pick)
+
+
+def setup_game():
+    root = bpy.data.objects["Player_Root"]
+    parts = [bpy.data.objects[n] for n in ("Player_Body", "Player_TacticalVest", "Player_Keffiyeh",
+                                           "Player_AssaultRifle")]
+    zcol = bpy.data.collections["Zombies_Prop"]
+    zombies = sorted([o for o in zcol.objects if o.type == "ARMATURE"], key=lambda o: o.name)
+    flames = [o for o in bpy.data.objects if o.name.startswith("Fire_Flames")]
+    lights = []
+    for nm in ("Fire_Light_01", "Fire_Light_02"):
+        o = bpy.data.objects.get(nm)
+        if o:
+            o.data.animation_data_clear()                        # on anime la lueur nous-mêmes
+            lights.append((o, o.data.energy))
+    GAME["cam"] = bpy.data.objects.get("Cam_ThirdPerson")
+    fx = build_fx()
+    colliders = build_colliders()
+    GAME["game"] = Game(root, parts, zombies, colliders, flames, lights, fx)
+    register_game()
+    print("[JEU] %d zombies · %d colliders · %d flammes animées" % (len(zombies), len(colliders), len(flames)))
+
+
+def play_main():
+    main()                      # génération du joueur, des zombies et du décor (inchangée)
+    setup_game()
+    print("\n" + "-" * 66)
+    print("   COMMANDES : ZQSD/WASD bouger · SOURIS viser · CLIC GAUCHE tirer")
+    print("               CLIC DROIT viser (zoom) · R recharger · F coup de crosse")
+    print("               ESPACE sauter · MAJ courir · P pause · ÉCHAP quitter")
+    print("               ENTRÉE : vague suivante / rejouer")
+    print("   Relancer le jeu : F3 > « The Last Survivor : Jouer »")
+    print("-" * 66 + "\n")
+    if CFG.get("AUTO_START", True):
+        if not launch_game():
+            print("   (lancez le jeu depuis une vue 3D)")
+
+
+if __name__ == "__main__":
+    play_main()
