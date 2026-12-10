@@ -2,4 +2,5 @@
 .env.*
 !.env.example
 .netlify/
+netlify-deploy/
 node_modules/
