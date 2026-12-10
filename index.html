@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0; url=./">
 <meta name="description" content="Portfolio d'Ilef Ben Othmen — Développeuse Full-Stack & Designer Multimédia.">
 <meta name="theme-color" content="#CAD2C5">
 <title>Ilef Ben Othmen — Portfolio</title>
@@ -155,9 +156,9 @@ form .btn{width:100%;justify-content:center}
 footer{padding:24px 0;border-top:1px solid var(--line);color:var(--soft);font-size:.78rem}
 footer .wrap{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
 /* ===== Chatbot ===== */
-.fab{position:fixed;right:18px;bottom:18px;z-index:90;width:52px;height:52px;border:0;border-radius:50%;background:var(--code);color:#fff;font-size:1.25rem;box-shadow:0 12px 28px rgba(31,69,69,.35);transition:transform .2s}
+.fab{position:fixed;right:18px;bottom:42px;z-index:90;width:52px;height:52px;border:0;border-radius:50%;background:var(--code);color:#fff;font-size:1.25rem;box-shadow:0 12px 28px rgba(31,69,69,.35);transition:transform .2s}
 .fab:hover{transform:scale(1.07)}
-.chat{position:fixed;right:18px;bottom:82px;z-index:90;display:none;flex-direction:column;width:min(340px,100% - 32px);height:min(470px,100dvh - 115px);background:var(--surf);border:1px solid var(--line);border-radius:18px;box-shadow:0 24px 60px rgba(31,69,69,.28);overflow:hidden}
+.chat{position:fixed;right:18px;bottom:106px;z-index:90;display:none;flex-direction:column;width:min(340px,100% - 32px);height:min(470px,100dvh - 115px);background:var(--surf);border:1px solid var(--line);border-radius:18px;box-shadow:0 24px 60px rgba(31,69,69,.28);overflow:hidden}
 .chat.open{display:flex;animation:pop .22s ease}
 @keyframes pop{from{opacity:0;transform:translateY(12px) scale(.97)}}
 .chat header{position:static;display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:var(--code);color:#fff;border:0;backdrop-filter:none}
@@ -280,7 +281,7 @@ footer .wrap{display:flex;justify-content:space-between;align-items:center;gap:1
      <i class="fa-brands fa-github"></i> Voir sur GitHub
     </a>
     <a class="btn fill dialog-game-download" id="dialogGameDownload" href="#" download hidden>
-     <i class="fa-solid fa-download"></i> Télécharger le jeu Android
+     <i class="fa-solid fa-download"></i> Télécharger l’application Android
     </a>
    </div>
   </div>
@@ -344,12 +345,12 @@ footer .wrap{display:flex;justify-content:space-between;align-items:center;gap:1
 /* ===== Data ===== */
 const GH = "https://github.com/Ilefbenothmen";
 const skills = [
- ["fa-code","Full-Stack Web",["Angular","Node.js","Express","PHP / PDO","MySQL","Sequelize","PL/SQL","Java"]],
+ ["fa-code","Full-Stack & Mobile",["Angular","Node.js","Express","PHP / PDO","MySQL","Firebase","Java","Kotlin","Jetpack Compose"]],
  ["fa-pen-ruler","UI/UX & Branding",["Figma","Photoshop","Illustrator","Wireframing","UI Design","Packaging"]],
- ["fa-cube","3D & Game Development",["Unity 2D","C#","Blender 3D","Modélisation","UV Mapping","Texturing","Animation"]],
+ ["fa-cube","3D & Game Development",["Unity 2D","C#","Blender 3D","Python","Vuforia","AR Foundation","Modélisation","UV Mapping","Texturing","Animation"]],
  ["fa-microchip","Embedded & Robotique",["STM32","Arduino","C / C++","MPU6050","HC-SR04","Motor Drivers"]]
 ];
-const cats = {web:"Sites & apps web/mobile",game:"Jeux Unity",modeling:"Modélisation 3D",design:"Design graphique"};
+const cats = {web:"Sites & apps web/mobile",app:"Applications interactives",game:"Jeux vidéo",modeling:"Modélisation 3D",design:"Design graphique"};
 // Chaque projet est un objet indépendant : dupliquez-en un et adaptez ses champs.
 // images, github, model, specificationFile, downloadFile et chatKeywords sont facultatifs.
 // Exemple : {category:"web",label:"Web",title:"Mon projet",images:["mon-image.png"],
@@ -367,6 +368,13 @@ const projects = [
   description:"Jeu 2D d'aventure avec déplacement du joueur, environnement interactif, ennemis et interface utilisateur.",
   downloadFile:"myGamef.apk",
   technologies:["Unity 2D","C#","Tilemap","Physics 2D","UI"],chatKeywords:["wild discover","jeu","android","apk","unity"]
+ },
+ {
+  category:"game",label:"Jeu de survie",title:"The Last Survivor — Survie face aux zombies",images:["gameblender1.png","gameblender2.png","game blender3.png","gameblender4.png"],
+  imageCaptions:["Le survivant face aux zombies","Combat et interface du jeu","Environnement post-apocalyptique","Objectif de la première vague"],
+  description:"Jeu d’action développé avec Blender et Python, dans un univers fictif post-apocalyptique. Le joueur incarne un résistant palestinien qui tente de survivre face aux hordes de zombies ayant envahi et ravagé le pays.",
+  technologies:["Blender","Python","Jeu vidéo 3D","Survie"],
+  chatKeywords:["the last survivor","last survivor","survivor","zombie","zombies","jeu de survie"]
  },
  {
   category:"design",label:"Design graphique",title:"Identité visuelle & packaging",images:["logo.jpg","pack.jpg"],
@@ -391,10 +399,32 @@ const projects = [
   github:"https://github.com/Ilefbenothmen/projet-blender",chatKeywords:["coffee shop","cafe"]
  },
  {
-  category:"web",label:"Application mobile",title:"Plant Manager — Prendre soin de ses plantes",images:[],
-  description:"Plant Manager est un concept d'application mobile de suivi des plantes. L'utilisateur peut créer une fiche pour chaque plante, consulter ses besoins, planifier les soins à effectuer et retrouver l'historique de son entretien. L'objectif est de faciliter l'organisation quotidienne grâce à une vue claire des plantes et des prochaines tâches.",
-  technologies:["Application mobile","Suivi des plantes","Rappels d'entretien"],
-  specificationFile:"cahier_de_charge (1).pdf",chatKeywords:["plant manager","plante","arrosage"]
+  category:"modeling",label:"Modélisation & 3D",title:"Téléphone fixe rétro — Modélisation 3D",images:["tlf.png"],
+  imageCaptions:["Rendu du téléphone fixe rétro"],
+  description:"Modélisation 3D d’un téléphone fixe rétro sous Blender, avec création des textures et réalisation d’une animation publicitaire. Le modèle 3D est consultable en ligne dans les détails du projet.",
+  technologies:["Blender","Modélisation 3D","Texturing","Animation publicitaire"],model:"tryblend1.glb",
+  chatKeywords:["telephone fixe","téléphone fixe","telephone","téléphone","phone","tlf"]
+ },
+ {
+  category:"app",label:"Application mobile",title:"GreenBuddy — Jardin virtuel",images:["greenbuddy1.jpg","greenbuddy2.jpg"],
+  imageCaptions:["Connexion et création de compte","Jardin virtuel et suivi des plantes"],
+  description:"GreenBuddy est une application mobile de jardinage virtuel. Elle permet de retrouver ses plantes dans un jardin personnel et de suivre les soins à leur apporter.",
+  technologies:["Application mobile","Jardin virtuel","Suivi des plantes"],
+  github:"https://github.com/Ilefbenothmen/greenBuddy",specificationFile:"cahier_de_charge (1).pdf",
+  chatKeywords:["greenbuddy","green buddy","plant manager","jardin virtuel","plantes","plante","arrosage"]
+ },
+ {
+  category:"app",label:"Réalité augmentée",title:"Système solaire — Exploration en réalité augmentée",images:["system_so1.jpg","systeme_so2.jpg"],
+  imageCaptions:["Système solaire détecté par la caméra","Fiche interactive de la planète Terre"],
+  description:"Application éducative de réalité augmentée développée avec Unity. En pointant la caméra vers une image cible, l’utilisateur découvre le système solaire et consulte des informations sur les planètes.",
+  technologies:["Unity","C#","Réalité augmentée","Reconnaissance d’image"],
+  downloadFile:"systemSo.apk",chatKeywords:["systeme solaire","système solaire","planetes","planètes","realite augmentee","apk"]
+ },
+ {
+  category:"app",label:"Application desktop",title:"QuizTime — Quiz et examens en temps réel",images:["quiz.time.png"],
+  description:"Application desktop permettant à un animateur de préparer et lancer un quiz ou un examen sous forme de questions. Les étudiants rejoignent la session et répondent en temps réel. Le projet s’appuie sur des services gRPC développés avec Node.js, Python et C#.",
+  technologies:["Application desktop","Node.js","Python","C#","gRPC"],
+  github:"https://github.com/Ilefbenothmen/quizTime",chatKeywords:["quiztime","quiz time","quiz","examen","grpc"]
  },
  {
   category:"web",label:"Web",title:"Application web d'apprentissage des langues",images:["lang-login.png","lang-dashboard.png"],
@@ -430,7 +460,7 @@ const parcours = [
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const tags = list => `<div class="tags">${list.map(t => `<span>${esc(t)}</span>`).join("")}</div>`;
-const projectIcons = {web:"fa-laptop-code",game:"fa-gamepad",modeling:"fa-cube",design:"fa-pen-ruler"};
+const projectIcons = {web:"fa-laptop-code",app:"fa-mobile-screen-button",game:"fa-gamepad",modeling:"fa-cube",design:"fa-pen-ruler"};
 const projectIcon = category => projectIcons[category] || "fa-folder-open";
 const modelCamera = model => {
  if (model === "coffeeShop.glb") return 'camera-target="-5m 30m 0m" camera-orbit="35deg 75deg 110m"';
@@ -529,7 +559,7 @@ document.addEventListener("click", e => {
  const target = e.target;
  if (!(target instanceof Element)) return;
  const img = target.closest("img");
- if (!img || imageDialog.contains(img)) return;
+ if (!img || img.closest(".proj") || imageDialog.contains(img)) return;
  e.preventDefault();
  e.stopPropagation();
  openImagePreview(img);
@@ -696,12 +726,13 @@ const kb = [
  [/stage|pfe|disponib|recrut|embauch/, "Ilef recherche un stage de fin d'études (PFE) pour 2026/2027, en développement web, UI/UX ou création numérique. Écrivez-lui via le formulaire de contact."],
  [/\bcv\b|curriculum/, "Le CV se télécharge avec le bouton « Télécharger mon CV » en haut de la page."],
  [/contact|mail|joindre|linkedin|github|telephone|email/, "Email : ilefbenothmen12@gmail.com\nGitHub : github.com/Ilefbenothmen\nLinkedIn : Ilef Ben Othmen\nOu utilisez le formulaire en bas de page."],
- [/competence|skill|techno|stack|angular|node|laravel|figma|langage|program|developp/, "Full-Stack : Angular, Node.js/Express, Laravel, PHP, MySQL, Java.\nUI/UX : Figma, Photoshop, Illustrator.\n3D & jeux : Unity, C#, Blender.\nEmbarqué : STM32, Arduino, C/C++."],
+ [/competence|skill|techno|stack|angular|node|laravel|figma|langage|program|developp/, "Web & mobile : Angular, Node.js/Express, Laravel, PHP, MySQL, Firebase, Kotlin et Jetpack Compose.\nUI/UX : Figma, Photoshop, Illustrator.\n3D, jeux & réalité augmentée : Unity, C#, Blender, Python, Vuforia et AR Foundation.\nEmbarqué : STM32, Arduino, C/C++."],
  [/robot|maze|arduino|stm|embarque/, "Maze Runner : conception mécanique d'un robot sous SolidWorks. Ilef travaille aussi avec STM32 et Arduino (capteurs MPU6050, HC-SR04)."],
- [/jeu|unity|game|wild|android|apk/, "WildDiscover est un jeu d'exploration 2D développé avec Unity et C#. Ouvrez les détails du projet dans « Réalisations » pour télécharger le jeu Android."],
- [/plant|plante|arros|jardin/, "Plant Manager est un concept d'application mobile pour gérer ses plantes, leurs besoins et leurs rappels de soin. Son cahier des charges est téléchargeable depuis les détails du projet, section « Réalisations »."],
- [/3d|blender|solidworks|modelisation|maquette/, "En 3D, Ilef a réalisé une boule à neige, un coffee shop et la Coupole du Rocher avec Blender, ainsi que le robot Maze Runner avec SolidWorks. Ouvrez les projets pour voir les modèles interactifs."],
- [/projet|realisation|travaux|portfolio/, "Les projets comprennent une plateforme GIS, WildDiscover, identité visuelle et packaging, Maze Runner, trois modèles Blender, Plant Manager, l'application d'apprentissage des langues et une boutique de bijoux. Voir « Réalisations »."],
+ [/zombie|survivor|last survivor/, "The Last Survivor est un jeu de survie développé avec Blender et Python, dans un univers fictif post-apocalyptique. Ouvrez ses détails dans « Réalisations » pour voir les captures."],
+ [/jeu|unity|game|wild|android|apk/, "Ilef a développé WildDiscover, un jeu d'exploration 2D sous Unity et C#, ainsi que The Last Survivor, un jeu de survie sous Blender et Python. Ouvrez les détails des projets dans « Réalisations »."],
+ [/plant|plante|arros|jardin|greenbuddy/, "GreenBuddy est une application mobile de jardinage virtuel pour retrouver ses plantes et suivre les soins à leur apporter. Son cahier des charges est disponible dans les détails du projet."],
+ [/3d|blender|solidworks|modelisation|maquette|telephone fixe/, "En 3D, Ilef a réalisé une boule à neige, un coffee shop, un téléphone fixe rétro et la Coupole du Rocher avec Blender, ainsi qu’un robot Maze Runner avec SolidWorks. Les modèles disponibles se consultent dans les détails des projets."],
+ [/projet|realisation|travaux|portfolio/, "Les projets comprennent une plateforme GIS, WildDiscover, The Last Survivor, GreenBuddy, une application de réalité augmentée du système solaire, QuizTime, plusieurs créations Blender, l'application d'apprentissage des langues et une boutique de bijoux. Voir « Réalisations »."],
  [/formation|etude|iset|parcours|study|studies|degree|education|scout|club|magazine/, "Ilef est en 3ème année Multimédia et Développement Web à l'ISET Kélibia. Elle a fait un stage chez GIS Ariana, est Responsable RH du club T'SCAI, cheftaine chez les Scouts Tunisiens et rédactrice au magazine Ayyildiz."],
  [/merci|thanks|super|parfait/, "Avec plaisir ! N'hésitez pas si vous avez d'autres questions."]
 ];
@@ -719,7 +750,7 @@ function projectAnswer(question) {
  return matches.map(project => {
   const details = `${project.title} : ${project.description}`;
   const technologies = project.technologies?.length ? ` Technologies : ${project.technologies.join(", ")}.` : "";
-  const download = project.downloadFile ? " Le jeu Android est téléchargeable depuis les détails du projet." : "";
+  const download = project.downloadFile ? " Le fichier APK Android est téléchargeable depuis les détails du projet." : "";
   const model = project.model ? " Le modèle 3D interactif est visible dans les détails du projet." : "";
   const github = project.github ? ` GitHub : ${project.github}.` : "";
   const specification = project.specificationFile ? " Le cahier des charges est disponible dans les détails du projet." : "";
