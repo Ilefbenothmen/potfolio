@@ -113,6 +113,9 @@ nav{display:flex;align-items:center;justify-content:space-between;gap:20px;heigh
 .dialog-section{padding:0 18px}
 .dialog-section[hidden]{display:none}
 .dialog-section h3{margin:0 0 10px;font-size:.86rem}
+.dialog-model-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px}
+.dialog-model-item{display:grid;gap:7px;min-width:0;margin:0}
+.dialog-model-item figcaption{color:var(--soft);font-size:.74rem;font-weight:600;text-align:center}
 .dialog-model-viewer{display:block;width:100%;height:260px;border-radius:10px;background:var(--bg)}
 .dialog-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:7px}
 .dialog-gallery img{width:100%;height:190px;object-fit:contain;border-radius:10px;background:var(--bg)}
@@ -259,7 +262,7 @@ footer .wrap{display:flex;justify-content:space-between;align-items:center;gap:1
    </div>
    <section class="dialog-section" id="dialogModelSection" hidden>
     <h3>Modèle 3D interactif</h3>
-    <div id="dialogModel"></div>
+    <div class="dialog-model-gallery" id="dialogModel"></div>
    </section>
    <section class="dialog-section" id="dialogPhotosSection" hidden>
     <h3>Photos et vidéos du projet</h3>
@@ -352,7 +355,7 @@ const skills = [
 ];
 const cats = {web:"Sites & apps web/mobile",app:"Applications interactives",game:"Jeux vidéo",modeling:"Modélisation 3D",design:"Design graphique"};
 // Chaque projet est un objet indépendant : dupliquez-en un et adaptez ses champs.
-// images, videos, github, model, specificationFile, downloadFile et chatKeywords sont facultatifs.
+// images, videos, github, model, models, specificationFile, downloadFile et chatKeywords sont facultatifs.
 // Exemple : {category:"web",label:"Web",title:"Mon projet",images:["mon-image.png"],
 //   description:"Description du projet.",technologies:["HTML","CSS"],github:"https://...",
 //   model:null,specificationFile:null,downloadFile:null,chatKeywords:["mon projet"]}
@@ -398,13 +401,13 @@ const projects = [
  {
   category:"modeling",label:"Modélisation & 3D",title:"Boule à neige — Modélisation 3D",images:["BN1.png","BN2.png"],
   description:"Modélisation et rendu 3D d'une boule à neige réalisés avec Blender.",
-  technologies:["Blender","Modélisation 3D","Rendu"],model:"bouldeneige.glb",
+  technologies:["Blender","Modélisation 3D","Rendu"],models:["bouldeneige.glb","boule.glb"],
   github:"https://github.com/Ilefbenothmen/projet-blender",chatKeywords:["boule a neige","snow globe"]
  },
  {
   category:"modeling",label:"Modélisation & 3D",title:"Coffee Shop — Modélisation 3D",images:["coffee3.png","coffee1.png","coffee2.png"],
   description:"Modélisation 3D d'un coffee shop avec visualisation interactive du modèle. Les captures présentent plusieurs angles de la maquette réalisée avec Blender.",
-  technologies:["Blender","Modélisation 3D","Architecture intérieure"],model:"coffeeShop.glb",
+  technologies:["Blender","Modélisation 3D","Architecture intérieure"],models:["coffeeShop.glb","coffe.glb"],
   github:"https://github.com/Ilefbenothmen/projet-blender",chatKeywords:["coffee shop","cafe"]
  },
  {
@@ -412,14 +415,14 @@ const projects = [
   videos:["video_final_ralenti_web.mp4"],videoCaptions:["Animation publicitaire du téléphone fixe rétro"],
   imageCaptions:["Rendu du téléphone fixe rétro"],
   description:"Modélisation 3D d’un téléphone fixe rétro sous Blender, avec création des textures et réalisation d’une animation publicitaire. Le modèle 3D est consultable en ligne dans les détails du projet.",
-  technologies:["Blender","Modélisation 3D","Texturing","Animation publicitaire"],model:"tlf.glb",
+  technologies:["Blender","Modélisation 3D","Texturing","Animation publicitaire"],model:"telephone.glb",
   chatKeywords:["telephone fixe","téléphone fixe","telephone","téléphone","phone","tlf"]
  },
  {
   category:"modeling",label:"Modélisation & 3D",title:"Piscine — Modélisation 3D",images:["piscine.png"],
   imageCaptions:["Rendu 3D de la piscine"],
   description:"Projet de modélisation 3D d'une piscine extérieure. Le rendu présente un bassin, des escaliers et un éclairage intégré.",
-  technologies:["Modélisation 3D","Piscine","Éclairage"],
+  technologies:["Modélisation 3D","Piscine","Éclairage"],model:"piscine.glb",
   chatKeywords:["piscine","pool","swimming pool"]
  },
  {
@@ -493,16 +496,17 @@ $("filters").innerHTML = [["all","Tous"],...Object.entries(cats)].map(([k,v],i) 
  `<button data-f="${k}" aria-pressed="${i===0}" class="${i===0?"on":""}">${v}</button>`).join("");
 
 $("projectsGrid").innerHTML = projects.map((project,index) => {
- const {category,title,images=[],model} = project;
+ const {category,title,images=[],model,models=[]} = project;
  const cover = images[0];
+ const previewModel = models[0] || model;
  const imageContent = cover
   ? `<img src="${esc(cover)}" alt="${esc(title)}" loading="lazy">`
-  : model
-  ? `<model-viewer class="project-model preview-model" src="${esc(model)}" ${modelCamera(model)} camera-controls auto-rotate auto-rotate-delay="0" rotation-per-second="18deg" shadow-intensity="1" exposure="1" interaction-prompt="none" aria-label="Modèle 3D de ${esc(title)}"></model-viewer>`
+  : previewModel
+  ? `<model-viewer class="project-model preview-model" src="${esc(previewModel)}" ${modelCamera(previewModel)} camera-controls auto-rotate auto-rotate-delay="0" rotation-per-second="18deg" shadow-intensity="1" exposure="1" interaction-prompt="none" aria-label="Modèle 3D de ${esc(title)}"></model-viewer>`
   : `<span class="project-placeholder" aria-hidden="true"><i class="fa-solid ${projectIcon(category)}"></i><span>Aperçu à ajouter</span></span>`;
 
  return `<button class="proj" type="button" data-c="${esc(category)}" data-project="${index}" aria-label="Voir les détails du projet : ${esc(title)}" aria-haspopup="dialog">
-   <span class="imgs${cover||model?"":" empty"}">
+   <span class="imgs${cover||previewModel?"":" empty"}">
     ${imageContent}
     <span class="project-name-tab">${esc(title)}</span>
    </span>
@@ -613,8 +617,9 @@ function openProject(index, trigger) {
  const project = projects[index];
  if (!project) return;
  const {
-  category,label,title,images=[],imageCaptions=[],videos=[],videoCaptions=[],description,technologies=[],github,model,specificationFile,downloadFile
+  category,label,title,images=[],imageCaptions=[],videos=[],videoCaptions=[],description,technologies=[],github,model,models=[],specificationFile,downloadFile
  } = project;
+ const modelPaths = models.length ? models : model ? [model] : [];
  lastProjectTrigger = trigger;
  $("dialogCategory").textContent = `${cats[category]} · ${label}`;
  $("dialogTitle").textContent = title;
@@ -627,10 +632,12 @@ function openProject(index, trigger) {
  dialogSpecification.hidden = !specificationFile;
  dialogSpecificationDownload.href = specificationFile ? esc(specificationFile) : "#";
  dialogSpecificationDownload.hidden = !specificationFile;
- dialogModelSection.hidden = !model;
- dialogModel.innerHTML = model
-  ? `<model-viewer class="project-model dialog-model-viewer" src="${esc(model)}" ${modelCamera(model)} camera-controls auto-rotate auto-rotate-delay="0" rotation-per-second="18deg" shadow-intensity="1" exposure="1" interaction-prompt="auto" aria-label="Modèle 3D interactif de ${esc(title)}"></model-viewer>`
-  : "";
+ dialogModelSection.hidden = !modelPaths.length;
+ dialogModel.innerHTML = modelPaths.map((modelPath,index) => {
+  const label = modelPaths.length > 1 ? `Modèle ${index+1}` : `Modèle 3D interactif de ${title}`;
+  const caption = modelPaths.length > 1 ? `<figcaption>Modèle 3D ${index+1}</figcaption>` : "";
+  return `<figure class="dialog-model-item">${caption}<model-viewer class="project-model dialog-model-viewer" src="${esc(modelPath)}" ${modelCamera(modelPath)} camera-controls auto-rotate auto-rotate-delay="0" rotation-per-second="18deg" shadow-intensity="1" exposure="1" interaction-prompt="auto" aria-label="${esc(label)}"></model-viewer></figure>`;
+ }).join("");
  const photos = images.length || videos.length
   ? [
    ...images.map((src,index) => {
@@ -774,7 +781,8 @@ function projectAnswer(question) {
   const details = `${project.title} : ${project.description}`;
   const technologies = project.technologies?.length ? ` Technologies : ${project.technologies.join(", ")}.` : "";
   const download = project.downloadFile ? " Le fichier APK Android est téléchargeable depuis les détails du projet." : "";
-  const model = project.model ? " Le modèle 3D interactif est visible dans les détails du projet." : "";
+  const modelCount = project.models?.length || (project.model ? 1 : 0);
+  const model = modelCount > 1 ? ` Les ${modelCount} modèles 3D sont visibles dans les détails du projet.` : modelCount ? " Le modèle 3D interactif est visible dans les détails du projet." : "";
   const github = project.github ? ` GitHub : ${project.github}.` : "";
   const specification = project.specificationFile ? " Le cahier des charges est disponible dans les détails du projet." : "";
   return `${details}${technologies}${model}${download}${specification}${github} Retrouvez-le dans « Réalisations ».`;
