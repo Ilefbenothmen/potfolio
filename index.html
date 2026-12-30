@@ -116,6 +116,7 @@ nav{display:flex;align-items:center;justify-content:space-between;gap:20px;heigh
 .dialog-model-viewer{display:block;width:100%;height:260px;border-radius:10px;background:var(--bg)}
 .dialog-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:7px}
 .dialog-gallery img{width:100%;height:190px;object-fit:contain;border-radius:10px;background:var(--bg)}
+.dialog-gallery video{display:block;width:100%;max-height:70dvh;border-radius:10px;background:#000}
 .dialog-gallery-item{min-width:0}
 .dialog-gallery-item figcaption{padding:5px 4px;color:var(--soft);font-size:.74rem;font-weight:600;text-align:center}
 .dialog-photo-placeholder{grid-column:1/-1;display:grid;min-height:130px;place-items:center;gap:8px;border:1px dashed var(--line);border-radius:10px;color:var(--soft);font-size:.8rem}
@@ -261,7 +262,7 @@ footer .wrap{display:flex;justify-content:space-between;align-items:center;gap:1
     <div id="dialogModel"></div>
    </section>
    <section class="dialog-section" id="dialogPhotosSection" hidden>
-    <h3>Photos du projet</h3>
+    <h3>Photos et vidéos du projet</h3>
     <div class="dialog-gallery" id="dialogPhotos"></div>
    </section>
    <div class="dialog-content">
@@ -346,12 +347,12 @@ const GH = "https://github.com/Ilefbenothmen";
 const skills = [
  ["fa-code","Full-Stack & Mobile",["Angular","Node.js","Express","PHP / PDO","MySQL","Firebase","Java","Kotlin","Jetpack Compose"]],
  ["fa-pen-ruler","UI/UX & Branding",["Figma","Photoshop","Illustrator","Wireframing","UI Design","Packaging"]],
- ["fa-cube","3D & Game Development",["Unity 2D","C#","Blender 3D","Python","Vuforia","AR Foundation","Modélisation","UV Mapping","Texturing","Animation"]],
+ ["fa-cube","3D & Game Development",["Unity 2D","Unity 3D","C#","Blender 3D","Python","Vuforia","AR Foundation","Modélisation","UV Mapping","Texturing","Animation"]],
  ["fa-microchip","Embedded & Robotique",["STM32","Arduino","C / C++","MPU6050","HC-SR04","Motor Drivers"]]
 ];
 const cats = {web:"Sites & apps web/mobile",app:"Applications interactives",game:"Jeux vidéo",modeling:"Modélisation 3D",design:"Design graphique"};
 // Chaque projet est un objet indépendant : dupliquez-en un et adaptez ses champs.
-// images, github, model, specificationFile, downloadFile et chatKeywords sont facultatifs.
+// images, videos, github, model, specificationFile, downloadFile et chatKeywords sont facultatifs.
 // Exemple : {category:"web",label:"Web",title:"Mon projet",images:["mon-image.png"],
 //   description:"Description du projet.",technologies:["HTML","CSS"],github:"https://...",
 //   model:null,specificationFile:null,downloadFile:null,chatKeywords:["mon projet"]}
@@ -364,12 +365,21 @@ const projects = [
  },
  {
   category:"game",label:"Game Dev",title:"WildDiscover — Jeu d'exploration 2D",images:["game1.jpg","game2.jpg"],
+  videos:["descover_web.mp4"],videoCaptions:["Gameplay de WildDiscover — jeu d'exploration 2D"],
   description:"Jeu 2D d'aventure avec déplacement du joueur, environnement interactif, ennemis et interface utilisateur.",
   downloadFile:"myGamef.apk",
   technologies:["Unity 2D","C#","Tilemap","Physics 2D","UI"],chatKeywords:["wild discover","jeu","android","apk","unity"]
  },
  {
+  category:"game",label:"Game Dev",title:"Mdina Runner — Jeu de course 3D",images:["mdina_runner_cover.jpg"],
+  videos:["mdina_runner_web.mp4"],videoCaptions:["Gameplay de Mdina Runner"],
+  description:"Jeu de course 3D développé avec Unity. Le joueur court dans une médina tunisienne et doit éviter les obstacles pour ne rien percuter sur son chemin.",
+  technologies:["Unity 3D","C#","Jeu de course","Runner"],
+  chatKeywords:["mdina runner","medina runner","medina","médina","jeu 3d","runner"]
+ },
+ {
   category:"game",label:"Jeu de survie",title:"The Last Survivor — Survie face aux zombies",images:["gameblender1.png","gameblender2.png","game blender3.png","gameblender4.png"],
+  videos:["zombie_web.mp4"],videoCaptions:["Extrait de gameplay de The Last Survivor"],
   imageCaptions:["Le survivant face aux zombies","Combat et interface du jeu","Environnement post-apocalyptique","Objectif de la première vague"],
   description:"Jeu d’action développé avec Blender et Python, dans un univers fictif post-apocalyptique. Le joueur incarne un résistant palestinien qui tente de survivre face aux hordes de zombies ayant envahi et ravagé le pays.",
   technologies:["Blender","Python","Jeu vidéo 3D","Survie"],
@@ -399,10 +409,18 @@ const projects = [
  },
  {
   category:"modeling",label:"Modélisation & 3D",title:"Téléphone fixe rétro — Modélisation 3D",images:["tlf.png"],
+  videos:["video_final_ralenti_web.mp4"],videoCaptions:["Animation publicitaire du téléphone fixe rétro"],
   imageCaptions:["Rendu du téléphone fixe rétro"],
   description:"Modélisation 3D d’un téléphone fixe rétro sous Blender, avec création des textures et réalisation d’une animation publicitaire. Le modèle 3D est consultable en ligne dans les détails du projet.",
   technologies:["Blender","Modélisation 3D","Texturing","Animation publicitaire"],model:"tryblend1.glb",
   chatKeywords:["telephone fixe","téléphone fixe","telephone","téléphone","phone","tlf"]
+ },
+ {
+  category:"modeling",label:"Modélisation & 3D",title:"Piscine — Modélisation 3D",images:["piscine.png"],
+  imageCaptions:["Rendu 3D de la piscine"],
+  description:"Projet de modélisation 3D d'une piscine extérieure. Le rendu présente un bassin, des escaliers et un éclairage intégré.",
+  technologies:["Modélisation 3D","Piscine","Éclairage"],
+  chatKeywords:["piscine","pool","swimming pool"]
  },
  {
   category:"app",label:"Application mobile",title:"GreenBuddy — Jardin virtuel",images:["greenbuddy1.jpg","greenbuddy2.jpg"],
@@ -595,7 +613,7 @@ function openProject(index, trigger) {
  const project = projects[index];
  if (!project) return;
  const {
-  category,label,title,images=[],imageCaptions=[],description,technologies=[],github,model,specificationFile,downloadFile
+  category,label,title,images=[],imageCaptions=[],videos=[],videoCaptions=[],description,technologies=[],github,model,specificationFile,downloadFile
  } = project;
  lastProjectTrigger = trigger;
  $("dialogCategory").textContent = `${cats[category]} · ${label}`;
@@ -613,12 +631,18 @@ function openProject(index, trigger) {
  dialogModel.innerHTML = model
   ? `<model-viewer class="project-model dialog-model-viewer" src="${esc(model)}" ${modelCamera(model)} camera-controls auto-rotate auto-rotate-delay="0" rotation-per-second="18deg" shadow-intensity="1" exposure="1" interaction-prompt="auto" aria-label="Modèle 3D interactif de ${esc(title)}"></model-viewer>`
   : "";
- const photos = images.length
-  ? images.map((src,index) => {
-   const caption = imageCaptions[index];
-   const image = `<img src="${esc(src)}" alt="${esc(title)}${caption ? ` — ${esc(caption)}` : ""}" loading="eager">`;
-   return caption ? `<figure class="dialog-gallery-item">${image}<figcaption>${esc(caption)}</figcaption></figure>` : image;
-  }).join("")
+ const photos = images.length || videos.length
+  ? [
+   ...images.map((src,index) => {
+    const caption = imageCaptions[index];
+    const image = `<img src="${esc(src)}" alt="${esc(title)}${caption ? ` — ${esc(caption)}` : ""}" loading="eager">`;
+    return caption ? `<figure class="dialog-gallery-item">${image}<figcaption>${esc(caption)}</figcaption></figure>` : image;
+   }),
+   ...videos.map((src,index) => {
+    const caption = videoCaptions[index] || `Vidéo — ${title}`;
+    return `<figure class="dialog-gallery-item"><video controls preload="none" playsinline aria-label="${esc(caption)}"><source src="${esc(src)}" type="video/mp4">Votre navigateur ne prend pas en charge la lecture vidéo.</video><figcaption>${esc(caption)}</figcaption></figure>`;
+   })
+  ].join("")
   : `<div class="dialog-photo-placeholder"><i class="fa-regular fa-image"></i><span>Photos du projet à ajouter</span></div>`;
  dialogPhotos.innerHTML = photos;
  setupImageZoom(dialogPhotos);
@@ -630,7 +654,7 @@ function openProject(index, trigger) {
   const item = img.closest(".dialog-gallery-item");
   if (item) item.remove();
   else img.remove();
-  if (!dialogPhotos.querySelector("img")) {
+  if (!dialogPhotos.querySelector("img, video")) {
    dialogPhotos.innerHTML = `<div class="dialog-photo-placeholder"><i class="fa-regular fa-image"></i><span>Photos du projet à ajouter</span></div>`;
   }
  }, {once:true}));
@@ -728,10 +752,10 @@ const kb = [
  [/competence|skill|techno|stack|angular|node|laravel|figma|langage|program|developp/, "Web & mobile : Angular, Node.js/Express, Laravel, PHP, MySQL, Firebase, Kotlin et Jetpack Compose.\nUI/UX : Figma, Photoshop, Illustrator.\n3D, jeux & réalité augmentée : Unity, C#, Blender, Python, Vuforia et AR Foundation.\nEmbarqué : STM32, Arduino, C/C++."],
  [/robot|maze|arduino|stm|embarque/, "Maze Runner : conception mécanique d'un robot sous SolidWorks. Ilef travaille aussi avec STM32 et Arduino (capteurs MPU6050, HC-SR04)."],
  [/zombie|survivor|last survivor/, "The Last Survivor est un jeu de survie développé avec Blender et Python, dans un univers fictif post-apocalyptique. Ouvrez ses détails dans « Réalisations » pour voir les captures."],
- [/jeu|unity|game|wild|android|apk/, "Ilef a développé WildDiscover, un jeu d'exploration 2D sous Unity et C#, ainsi que The Last Survivor, un jeu de survie sous Blender et Python. Ouvrez les détails des projets dans « Réalisations »."],
+ [/jeu|unity|game|wild|android|apk|runner|mdina|medina/, "Ilef a développé WildDiscover, un jeu d'exploration 2D sous Unity et C#, Mdina Runner, un jeu de course 3D sous Unity, ainsi que The Last Survivor, un jeu de survie. Ouvrez les détails des projets dans « Réalisations »."],
  [/plant|plante|arros|jardin|greenbuddy/, "GreenBuddy est une application mobile de jardinage virtuel pour retrouver ses plantes et suivre les soins à leur apporter. Son cahier des charges est disponible dans les détails du projet."],
- [/3d|blender|solidworks|modelisation|maquette|telephone fixe/, "En 3D, Ilef a réalisé une boule à neige, un coffee shop, un téléphone fixe rétro et la Coupole du Rocher avec Blender, ainsi qu’un robot Maze Runner avec SolidWorks. Les modèles disponibles se consultent dans les détails des projets."],
- [/projet|realisation|travaux|portfolio/, "Les projets comprennent une plateforme GIS, WildDiscover, The Last Survivor, GreenBuddy, une application de réalité augmentée du système solaire, QuizTime, plusieurs créations Blender, l'application d'apprentissage des langues et une boutique de bijoux. Voir « Réalisations »."],
+ [/3d|blender|solidworks|modelisation|maquette|telephone fixe|piscine|pool/, "En 3D, Ilef a réalisé une piscine, une boule à neige, un coffee shop, un téléphone fixe rétro et la Coupole du Rocher, ainsi qu’un robot Maze Runner. Les projets et leurs médias sont visibles dans les détails."],
+ [/projet|realisation|travaux|portfolio/, "Les projets comprennent une plateforme GIS, WildDiscover, Mdina Runner, The Last Survivor, GreenBuddy, une application de réalité augmentée du système solaire, QuizTime, des créations 3D dont une piscine, l'application d'apprentissage des langues et une boutique de bijoux. Voir « Réalisations »."],
  [/formation|etude|iset|parcours|study|studies|degree|education|scout|club|magazine/, "Ilef est en 3ème année Multimédia et Développement Web à l'ISET Kélibia. Elle a fait un stage chez GIS Ariana, est Responsable RH du club T'SCAI, cheftaine chez les Scouts Tunisiens et rédactrice au magazine Ayyildiz."],
  [/merci|thanks|super|parfait/, "Avec plaisir ! N'hésitez pas si vous avez d'autres questions."]
 ];
